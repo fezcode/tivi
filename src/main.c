@@ -26,7 +26,7 @@
 #include <string.h>
 #include <time.h>
 
-#define TIVI_VERSION "0.5.4"
+#define TIVI_VERSION "0.5.5"
 #define SS 2                 // supersample factor — the whole UI is rendered at
                              // SS× and downscaled with bilinear, for smooth AA on
                              // every shape, icon, and glyph (as in Timp).
@@ -1644,7 +1644,21 @@ int main(int argc, char **argv) {
             scircle((float)midx, ty, 27, afade(ACCENT, ca));
             if (playing) ic_pause(midx, ty, 12, afade(BG1, ca)); else ic_play(midx + 2.0f, ty, 14, afade(BG1, ca));
             ic_prev(prevR.x + 20, prevR.y + 20, 12, afade(CheckCollisionPointRec(mp, prevR) ? TXT : alpha(TXT, 220), ca));
-            ic_next(nextR.x + 20, nextR.y + 20, 12, afade(CheckCollisionPointRec(mp, nextR) ? TXT : alpha(TXT, 220), ca));
+            {   // next: dimmed at the end of the queue (unless repeat-all / shuffle wraps), with a hover hint
+                bool canNext = playlist_has_next(&PL);
+                bool nh = CheckCollisionPointRec(mp, nextR);
+                ic_next(nextR.x + 20, nextR.y + 20, 12, afade(!canNext ? alpha(TXT, 70) : nh ? TXT : alpha(TXT, 220), ca));
+                static double nextHoverT = -1;
+                if (nh && !canNext) { if (nextHoverT < 0) nextHoverT = now; } else nextHoverT = -1;
+                if (nextHoverT >= 0 && now - nextHoverT > 0.35) {
+                    const char *tip = playlist_count(&PL) > 1 ? "Last in playlist  ·  R for repeat all" : "Nothing queued next";
+                    Vector2 tw = MeasureTextEx(fSmall, tip, 16, 0.2f);
+                    Rectangle tr2 = { nextR.x + 20 - tw.x / 2 - 10, nextR.y - tw.y - 18, tw.x + 20, tw.y + 10 };
+                    if (tr2.x + tr2.width > W - 8) tr2.x = W - 8 - tr2.width;
+                    DrawRectangleRounded(tr2, 0.45f, 8, afade(alpha(BG1, 240), ca));
+                    DrawTextEx(fSmall, tip, (Vector2){ tr2.x + 10, tr2.y + 5 }, 16, 0.2f, afade(TXT, ca));
+                }
+            }
             // volume
             float vfrac = clampf((g_muted ? 0 : g_volume) / 2.0f, 0, 1);   // slider spans 0..200%
             if (g_muted) ic_speaker_mute(muteR.x + 16, muteR.y + 16, 11, afade(MUT, ca)); else ic_audio(muteR.x + 16, muteR.y + 16, 11, afade(CheckCollisionPointRec(mp, muteR) ? TXT : MUT, ca));
