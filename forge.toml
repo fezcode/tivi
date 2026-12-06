@@ -1,6 +1,6 @@
 [app]
 name    = "tivi"
-version = "0.5.3"
+version = "0.5.4"
 id      = "io.tivi.tivi"
 icon    = "assets/tivi.ico"
 
@@ -20,6 +20,10 @@ default_dir = "${PROGRAMFILES}/tivi"
 # %APPDATA% and deleted by the app itself on first launch.)
 [uninstall]
 settings_dirs = ["${APPDATA}/fezcode/tivi"]     # config.ini lives here; offered as "Also remove my settings and data"
+# The app (smtc.c) registers a display name for its AppUserModelID at runtime (the
+# notification platform's registration for unpackaged apps). The installer never
+# writes that key, so it is not in the install log — name it here to remove it.
+registry_keys = ["HKCU\\Software\\Classes\\AppUserModelId\\Fezcode.tivi"]
 
 [[steps]]
 type  = "welcome"
@@ -68,6 +72,7 @@ target   = "${INSTALLDIR}/tivi.exe"
 location = "${DESKTOP}/tivi.lnk"
 name     = "tivi"
 icon     = "${INSTALLDIR}/tivi.exe"
+app_id   = "Fezcode.tivi"        # = SetCurrentProcessExplicitAppUserModelID in main.c
 label    = "Create Desktop Shortcut"
 optional = true
 default  = true
@@ -77,6 +82,7 @@ target   = "${INSTALLDIR}/tivi.exe"
 location = "${STARTMENU}/tivi/tivi.lnk"
 name     = "tivi"
 icon     = "${INSTALLDIR}/tivi.exe"
+app_id   = "Fezcode.tivi"        # the shell resolves the process's id through this shortcut
 label    = "Create Start Menu Entry"
 optional = true
 default  = true

@@ -26,7 +26,7 @@
 #include <string.h>
 #include <time.h>
 
-#define TIVI_VERSION "0.5.3"
+#define TIVI_VERSION "0.5.4"
 #define SS 2                 // supersample factor — the whole UI is rendered at
                              // SS× and downscaled with bilinear, for smooth AA on
                              // every shape, icon, and glyph (as in Timp).
@@ -917,8 +917,19 @@ static void print_help(void) {
 "(movie.srt, movie.en.srt) loads by itself — both toggle off in Settings.\n",
         TIVI_VERSION);
 }
+#ifdef _WIN32
+// Declared by hand (windows.h clashes with raylib names); lives in shell32.
+__declspec(dllimport) long __stdcall SetCurrentProcessExplicitAppUserModelID(const wchar_t *app_id);
+#endif
+
 // ---------- main ----------
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    // Stable shell identity. forge.toml stamps the same id on the installed
+    // shortcuts (app_id); that is how the shell maps it back to "tivi" for the
+    // taskbar and the media overlay (smtc.c) — the two must stay identical.
+    SetCurrentProcessExplicitAppUserModelID(L"Fezcode.tivi");
+#endif
     int argn = 0;
     char **args = os_args_utf8(argc, argv, &argn);
 
@@ -1011,7 +1022,7 @@ int main(int argc, char **argv) {
     SUB = subs_create();
     apply_sub_style();
 
-    mediakeys_start();
+    mediakeys_start(GetWindowHandle());
 
     // queue files from argv (a subtitle file is attached to the first video)
     const char *argSub = NULL;
@@ -1057,6 +1068,20 @@ int main(int argc, char **argv) {
 
         player_update(P, dt);
 
+        // ---- publish to the OS "now playing" session (media flyout / Now Playing) ----
+        {
+            static char np_title[512] = "";   // never a real title → first frame publishes
+            const char *t = open ? player_title(P) : "";
+            if (!t) t = "";
+            if (strcmp(t, np_title) != 0) {
+                snprintf(np_title, sizeof np_title, "%s", t);
+                mediakeys_now_playing(*t ? t : NULL);
+            }
+            bool pl = open && player_is_playing(P);
+            mediakeys_set_state(!open ? MK_STOPPED : (pl ? MK_PLAYING : MK_PAUSED));
+            mediakeys_set_timeline(open ? player_position(P) : 0, open ? player_duration(P) : 0);
+        }
+
         // ---- keep the screen awake while playing (video: display; audio: system) ----
         {
             static int awake = 0;
@@ -1074,6 +1099,8 @@ int main(int argc, char **argv) {
         // ---- media keys ----
         switch (mediakeys_poll()) {
             case MK_PLAYPAUSE: if (open) player_toggle(P); break;
+            case MK_PLAY:      if (open) player_play(P); break;
+            case MK_PAUSE:     if (open) player_pause(P); break;
             case MK_STOP:      if (open) { player_pause(P); player_seek(P, 0); } break;
             case MK_PREV:      prev_track(); break;
             case MK_NEXT:      next_track(); break;
@@ -2294,6 +2321,7 @@ int main(int argc, char **argv) {
     else if (!g_maximized && !os_is_zoomed(GetWindowHandle())) { Vector2 wp = GetWindowPosition(); CFG.win_x = (int)wp.x; CFG.win_y = (int)wp.y; CFG.win_w = GetScreenWidth(); CFG.win_h = GetScreenHeight(); CFG.has_win = true; }
     viconfig_save(&CFG);
     remember_current(); watch_save();   // last position before the player goes away
+    mediakeys_shutdown();   // drop the OS media session before the window goes
     menubar_shutdown();   // "bye" to Hisashi before the (slow) FFmpeg teardown
 
     // TIVI_PERF: shutdown stage markers — the exit path has been seen hanging
