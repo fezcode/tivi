@@ -138,6 +138,16 @@ void os_native_maximize_toggle(void *hwnd) {
     if (win) [win zoom:nil];
 }
 
+// Playback keep-awake via an NSProcessInfo activity (Foundation, no IOKit link).
+void os_keep_awake(int mode) {
+    static id activity = nil;
+    if (activity) { [[NSProcessInfo processInfo] endActivity:activity]; activity = nil; }
+    if (mode <= 0) return;
+    NSActivityOptions o = NSActivityIdleSystemSleepDisabled;
+    if (mode >= 2) o |= NSActivityIdleDisplaySleepDisabled;
+    activity = [[NSProcessInfo processInfo] beginActivityWithOptions:o reason:@"Media playback"];
+}
+
 int os_scan_dir_files(const char *utf8dir, void (*on_file)(const char *, void *), void *ud) {
     DIR *d = opendir(utf8dir);
     if (!d) return 0;

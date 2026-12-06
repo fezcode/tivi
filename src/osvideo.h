@@ -43,6 +43,10 @@ void os_snap_set_enabled(bool on);      // suspend hit-testing (fullscreen)
 bool os_is_zoomed(void *hwnd);          // natively maximized (snap / Win+Up)?
 void os_native_maximize_toggle(void *hwnd);
 
+// Keep the machine awake during playback: 0 = normal idle behaviour,
+// 1 = no system sleep (audio), 2 = no system sleep and no display sleep (video).
+void os_keep_awake(int mode);
+
 // List the plain files (no directories) of a directory, invoking on_file with a
 // UTF-8 full path per entry. Unicode-safe (FindFirstFileW). Returns the count;
 // 0 on error. Windows-only; a stub elsewhere.

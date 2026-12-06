@@ -26,7 +26,7 @@
 #include <string.h>
 #include <time.h>
 
-#define TIVI_VERSION "0.5.2"
+#define TIVI_VERSION "0.5.3"
 #define SS 2                 // supersample factor — the whole UI is rendered at
                              // SS× and downscaled with bilinear, for smooth AA on
                              // every shape, icon, and glyph (as in Timp).
@@ -391,6 +391,7 @@ static bool   g_center_play = false;
 static bool g_fullscreen = false;
 static int  g_fs_x, g_fs_y, g_fs_w, g_fs_h;   // geometry to restore when leaving fullscreen
 static bool g_maximized = false;
+static bool g_fs_was_zoomed = false;   // natively maximized (snap / Win+Up) when fullscreen was entered
 static int  g_restore_x, g_restore_y, g_restore_w, g_restore_h;
 static bool g_resizing = false; static int g_resize_edge = 0;  // bitmask L1 R2 T4 B8
 static float g_fixed_right, g_fixed_bottom;
@@ -780,6 +781,11 @@ static void snapshot(void) {
 static void toggle_fullscreen(void) {
     void *hwnd = GetWindowHandle();
     if (!g_fullscreen) {
+        // A natively maximized (zoomed) window ignores our move/resize and keeps
+        // insetting its client area by the hidden frame, so fullscreen never
+        // took. Restore it first; it is re-maximized when fullscreen ends.
+        g_fs_was_zoomed = os_is_zoomed(hwnd);
+        if (g_fs_was_zoomed) os_native_maximize_toggle(hwnd);
         Vector2 wp = GetWindowPosition();
         g_fs_x = (int)wp.x; g_fs_y = (int)wp.y; g_fs_w = GetScreenWidth(); g_fs_h = GetScreenHeight();
         int m = GetCurrentMonitor();
@@ -798,8 +804,10 @@ static void toggle_fullscreen(void) {
         if (!g_aot) ClearWindowState(FLAG_WINDOW_TOPMOST);
         SetWindowSize(g_fs_w, g_fs_h);
         SetWindowPosition(g_fs_x, g_fs_y);
-        os_round_window(hwnd, !g_maximized && !os_is_zoomed(hwnd));   // was maximized before fullscreen
         os_snap_set_enabled(true);
+        if (g_fs_was_zoomed && !os_is_zoomed(hwnd)) os_native_maximize_toggle(hwnd);
+        g_fs_was_zoomed = false;
+        os_round_window(hwnd, !g_maximized && !os_is_zoomed(hwnd));   // was maximized before fullscreen
         g_fullscreen = false;
     }
 }
@@ -1048,6 +1056,13 @@ int main(int argc, char **argv) {
         }
 
         player_update(P, dt);
+
+        // ---- keep the screen awake while playing (video: display; audio: system) ----
+        {
+            static int awake = 0;
+            int want = playing ? (player_has_video(P) ? 2 : 1) : 0;
+            if (want != awake) { os_keep_awake(want); awake = want; }
+        }
 
         // ---- auto-advance ----
         if (open && player_eof(P)) {

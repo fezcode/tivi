@@ -200,6 +200,13 @@ void os_native_maximize_toggle(void *hwnd) {
     ShowWindow(h, IsZoomed(h) ? SW_RESTORE : SW_MAXIMIZE);
 }
 
+void os_keep_awake(int mode) {
+    EXECUTION_STATE f = ES_CONTINUOUS;
+    if (mode >= 1) f |= ES_SYSTEM_REQUIRED;
+    if (mode >= 2) f |= ES_DISPLAY_REQUIRED;
+    SetThreadExecutionState(f);   // ES_CONTINUOUS alone clears the request
+}
+
 bool os_desktop_dir(char *out, int cap) {
     wchar_t w[MAX_PATH] = { 0 };
     if (SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL, SHGFP_TYPE_CURRENT, w) != S_OK) return false;
@@ -243,6 +250,7 @@ bool os_snap_active(void) { return false; }
 void os_snap_set_enabled(bool on) { (void)on; }
 bool os_is_zoomed(void *hwnd) { (void)hwnd; return false; }
 void os_native_maximize_toggle(void *hwnd) { (void)hwnd; }
+void os_keep_awake(int mode) { (void)mode; }
 int  os_scan_dir_files(const char *utf8dir, void (*on_file)(const char *utf8_path, void *ud), void *ud) { (void)utf8dir;(void)on_file;(void)ud; return 0; }
 bool os_desktop_dir(char *out, int cap) { (void)out;(void)cap; return false; }
 #endif
