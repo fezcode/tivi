@@ -127,6 +127,7 @@ void os_enable_snap(void *hwnd, int cap_left, int cap_right, int cap_h, int bord
 }
 bool os_snap_active(void) { return false; }
 void os_snap_set_enabled(bool on) { (void)on; }
+void os_snap_zones(int cap_left, int cap_right, int cap_h, int border) { (void)cap_left;(void)cap_right;(void)cap_h;(void)border; }
 
 bool os_is_zoomed(void *hwnd) {
     NSWindow *win = (__bridge NSWindow *)hwnd;

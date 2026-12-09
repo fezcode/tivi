@@ -40,6 +40,7 @@ bool os_work_area(void *hwnd, int *x, int *y, int *w, int *h);
 void os_enable_snap(void *hwnd, int cap_left, int cap_right, int cap_h, int border);
 bool os_snap_active(void);              // true once os_enable_snap() succeeded
 void os_snap_set_enabled(bool on);      // suspend hit-testing (fullscreen)
+void os_snap_zones(int cap_left, int cap_right, int cap_h, int border);   // re-size the zones (DPI change)
 bool os_is_zoomed(void *hwnd);          // natively maximized (snap / Win+Up)?
 void os_native_maximize_toggle(void *hwnd);
 

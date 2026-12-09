@@ -194,6 +194,9 @@ void os_enable_snap(void *hwnd, int cap_left, int cap_right, int cap_h, int bord
 
 bool os_snap_active(void) { return g_snap_prev != NULL; }
 void os_snap_set_enabled(bool on) { g_snap_on = on ? 1 : 0; }
+void os_snap_zones(int cap_left, int cap_right, int cap_h, int border) {
+    g_cap_left = cap_left; g_cap_right = cap_right; g_cap_h = cap_h; g_border = border;
+}
 bool os_is_zoomed(void *hwnd) { return hwnd && IsZoomed((HWND)hwnd); }
 void os_native_maximize_toggle(void *hwnd) {
     HWND h = (HWND)hwnd;
@@ -248,6 +251,7 @@ void os_console_attach(void) {}
 void os_enable_snap(void *hwnd, int cap_left, int cap_right, int cap_h, int border) { (void)hwnd;(void)cap_left;(void)cap_right;(void)cap_h;(void)border; }
 bool os_snap_active(void) { return false; }
 void os_snap_set_enabled(bool on) { (void)on; }
+void os_snap_zones(int cap_left, int cap_right, int cap_h, int border) { (void)cap_left;(void)cap_right;(void)cap_h;(void)border; }
 bool os_is_zoomed(void *hwnd) { (void)hwnd; return false; }
 void os_native_maximize_toggle(void *hwnd) { (void)hwnd; }
 void os_keep_awake(int mode) { (void)mode; }

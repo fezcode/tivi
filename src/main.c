@@ -26,21 +26,25 @@
 #include <string.h>
 #include <time.h>
 
-#define TIVI_VERSION "0.5.5"
-#define SS 2                 // supersample factor — the whole UI is rendered at
-                             // SS× and downscaled with bilinear, for smooth AA on
-                             // every shape, icon, and glyph (as in Timp).
+#define TIVI_VERSION "0.6.0"
+
+// All UI drawing goes through gx: shapes are anti-aliased analytically and text is
+// rasterized at its on-screen pixel size, so the UI renders straight to the
+// backbuffer at native resolution (and scales with the monitor's DPI).
+#define GX_IMPLEMENTATION
+#include "gx.h"
 
 // ---------- palette (Timp-style color themes, selectable in Settings) ----------
 static Color BG0, BG1, TXT, MUT, TRK, ACCENT;
 
 typedef struct { const char *name; Color bg0, bg1, txt, mut, trk, accent; } Theme;
 static const Theme THEMES[] = {
-    { "Gold",   { 18,16,13,255 }, { 8,7,5,255 }, { 236,227,207,255 }, { 150,139,114,255 }, { 60,54,42,255 }, { 201,164, 90,255 } },
+    { "Mist",   { 40,44,52,255 }, { 29,32,39,255 }, { 236,239,244,255 }, { 150,159,173,255 }, { 66,72,84,255 }, { 122,178,255,255 } },
     { "Ocean",  { 13,16,20,255 }, { 5,7,9,255 }, { 211,224,236,255 }, { 117,136,152,255 }, { 42,52,62,255 }, {  96,160,210,255 } },
     { "Forest", { 13,18,14,255 }, { 5,8,6,255 }, { 215,232,216,255 }, { 122,146,124,255 }, { 44,58,46,255 }, { 110,185,125,255 } },
     { "Rose",   { 20,14,15,255 }, { 9,5,6,255 }, { 238,215,218,255 }, { 156,122,127,255 }, { 64,44,47,255 }, { 214,110,120,255 } },
     { "Slate",  { 16,16,18,255 }, { 6,6,8,255 }, { 224,224,228,255 }, { 134,134,142,255 }, { 52,52,58,255 }, { 168,170,182,255 } },
+    { "Gold",   { 18,16,13,255 }, { 8,7,5,255 }, { 236,227,207,255 }, { 150,139,114,255 }, { 60,54,42,255 }, { 201,164, 90,255 } },
 };
 #define NTHEMES ((int)(sizeof(THEMES) / sizeof(THEMES[0])))
 static int g_theme = 0;
@@ -61,7 +65,7 @@ static Color clerp(Color a, Color b, float t) {
 static void apply_theme(int idx) {
     if (idx < 0 || idx > NTHEMES) idx = 0;
     g_theme = idx;
-    const Theme *t = &THEMES[(idx < NTHEMES) ? idx : 0];   // adaptive seeds from Gold
+    const Theme *t = &THEMES[(idx < NTHEMES) ? idx : 0];   // adaptive seeds from the default
     BG0 = t->bg0; BG1 = t->bg1; TXT = t->txt; MUT = t->mut; TRK = t->trk; ACCENT = t->accent;
     g_ad_have = false;
 }
@@ -71,10 +75,10 @@ static void adaptive_targets(float r, float g, float b) {
     Vector3 hsv = ColorToHSV((Color){ (unsigned char)(r * 255), (unsigned char)(g * 255), (unsigned char)(b * 255), 255 });
     float h = hsv.x, s = clampf(hsv.y * 1.5f, 0.30f, 0.72f);
     g_ad_acc = ColorFromHSV(h, s, 0.78f);
-    g_ad_bg0 = ColorFromHSV(h, 0.32f, 0.085f);
-    g_ad_bg1 = ColorFromHSV(h, 0.34f, 0.045f);
-    g_ad_trk = ColorFromHSV(h, 0.28f, 0.22f);
-    g_ad_mut = ColorFromHSV(h, 0.16f, 0.56f);
+    g_ad_bg0 = ColorFromHSV(h, 0.24f, 0.20f);    // lifted well off black: tinted, never a cave
+    g_ad_bg1 = ColorFromHSV(h, 0.26f, 0.145f);
+    g_ad_trk = ColorFromHSV(h, 0.22f, 0.33f);
+    g_ad_mut = ColorFromHSV(h, 0.14f, 0.64f);
     g_ad_txt = ColorFromHSV(h, 0.06f, 0.93f);
     g_ad_have = true;
 }
@@ -97,7 +101,7 @@ static void set_app_icon(void) {
 }
 
 // ---------- fonts ----------
-static Font fBig, fUI, fSmall;
+static const int fBig = GX_SEMIBOLD, fUI = GX_REGULAR, fSmall = GX_REGULAR;
 
 // Platform UI fonts — Segoe UI on Windows; SF Pro for text on macOS (the
 // variable SFNS.ttf loads at its Regular default, so the semibold weight falls
@@ -120,26 +124,20 @@ static const char *UI_REGULAR[]  = { "/usr/share/fonts/truetype/dejavu/DejaVuSan
                                      "/usr/share/fonts/TTF/DejaVuSans.ttf" };
 #endif
 
-static Font load_ui_font(const char **cands, int n, int px, int *cps, int cpc) {
-    for (int i = 0; i < n; i++)
-        if (FileExists(cands[i])) return LoadFontEx(cands[i], px, cps, cpc);
-    return LoadFontEx(cands[0], px, cps, cpc);   // missing everywhere → raylib default
-}
-
 // ---------- helpers ----------
 static float approach(float c, float t, float dt) { return c + (t - c) * (1.0f - expf(-dt * 14.0f)); }
 static Color alpha(Color c, unsigned char a) { c.a = a; return c; }
 static Color afade(Color c, float f) { c.a = (unsigned char)(c.a * (f < 0 ? 0 : f > 1 ? 1 : f)); return c; }
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-// Smooth filled circle. raylib's DrawCircle uses ~36 segments, so big circles look
-// faceted (polygonal) even under supersampling. Scale the segment count with the
-// radius so the curve stays smooth.
-static void scircle(float cx, float cy, float r, Color c) {
-    int segs = (int)(r * 4.0f);
-    if (segs < 64) segs = 64;
-    if (segs > 360) segs = 360;
-    DrawCircleSector((Vector2){ cx, cy }, r, 0, 360, segs, c);
+// Rounded rect by raylib-style roundness (0..1 of the shorter side), and its 1px outline.
+static void rr(Rectangle r, float roundness, Color c) {
+    gx_rrect(r, roundness * fminf(r.width, r.height) * 0.5f, c);
+}
+// Text centred in a box, both ways (Segoe's caps sit a touch above the em centre).
+static void text_center(int f, const char *t, Rectangle box, float size, float sp, Color c) {
+    Vector2 m = gx_measure(f, t, size, sp);
+    gx_text(f, t, (Vector2){ box.x + (box.width - m.x) / 2, box.y + (box.height - size) / 2 - size * 0.06f }, size, sp, c);
 }
 
 static void fmt_time(double s, char *buf, int cap) {
@@ -165,132 +163,181 @@ static PanelView panel_scroll_begin(Rectangle panel, float py, Vector2 mp, float
     if (*scroll > maxScroll) *scroll = maxScroll;
     if (*scroll < 0) *scroll = 0;
     v.inview = CheckCollisionPointRec(mp, v.view);
-    BeginScissorMode((int)(v.view.x * SS), (int)(v.view.y * SS), (int)(v.view.width * SS), (int)(v.view.height * SS));
+    gx_scissor(v.view);
     return v;
 }
 
+// Scrolled content fades into the panel at whichever edge has more beyond it,
+// instead of being sliced off mid-glyph; plus the scrollbar thumb.
+static void scroll_chrome(Rectangle view, Rectangle panel, float scroll, float content_h) {
+    if (content_h <= view.height) return;                 // nothing hidden
+    float maxScroll = content_h - view.height;
+    Color solid = alpha(BG0, 248), clear = alpha(BG0, 0);
+    if (scroll > 0.5f)
+        gx_grad_v((Rectangle){ panel.x + 1, view.y, panel.width - 2, 16 }, solid, clear);
+    if (scroll < maxScroll - 0.5f)
+        gx_grad_v((Rectangle){ panel.x + 1, view.y + view.height - 16, panel.width - 2, 16 }, clear, solid);
+    float th = fmaxf(view.height * view.height / content_h, 24);
+    float ty = view.y + (view.height - th) * (scroll / maxScroll);
+    gx_rrect((Rectangle){ panel.x + panel.width - 6, ty, 3, th }, 1.5f, alpha(ACCENT, 140));
+}
+
 static void panel_scroll_end(PanelView v, Rectangle panel, float scroll, float content_h) {
-    EndScissorMode();
-    if (content_h <= v.view.height) return;              // nothing hidden, no bar
-    float maxScroll = content_h - v.view.height;
-    float th = v.view.height * v.view.height / content_h;
-    float ty = v.top + (maxScroll > 0 ? (v.view.height - th) * (scroll / maxScroll) : 0);
-    DrawRectangleRounded((Rectangle){ panel.x + panel.width - 5, ty, 3, th }, 1, 4, alpha(ACCENT, 130));
+    gx_scissor_end();
+    scroll_chrome(v.view, panel, scroll, content_h);
 }
 
 // "Label            [<]  value  [>]" — the right-aligned stepper used by the
 // subtitle settings. Returns -1 / +1 on a click this frame, else 0; the caller
 // owns the step so it can pick its own increment.
+static void draw_fit(int f, const char *txt, Vector2 pos, float size, float sp, Color c, float maxw);
+
+// "-" "+" "<" ">" drawn as strokes, so they sit dead centre in the button
+// (font glyphs carry their own side bearings and baseline).
+static void stepper_glyph(Rectangle b, const char *g, Color c) {
+    float cx = b.x + b.width / 2, cy = b.y + b.height / 2, k = 4.5f, t = 1.8f;
+    switch (g[0]) {
+        case '-': gx_line_round((Vector2){ cx - k, cy }, (Vector2){ cx + k, cy }, t, c); break;
+        case '+': gx_line_round((Vector2){ cx - k, cy }, (Vector2){ cx + k, cy }, t, c);
+                  gx_line_round((Vector2){ cx, cy - k }, (Vector2){ cx, cy + k }, t, c); break;
+        case '<': gx_line_round((Vector2){ cx + 2, cy - k }, (Vector2){ cx - 2.5f, cy }, t, c);
+                  gx_line_round((Vector2){ cx - 2.5f, cy }, (Vector2){ cx + 2, cy + k }, t, c); break;
+        default:  gx_line_round((Vector2){ cx - 2, cy - k }, (Vector2){ cx + 2.5f, cy }, t, c);
+                  gx_line_round((Vector2){ cx + 2.5f, cy }, (Vector2){ cx - 2, cy + k }, t, c); break;
+    }
+}
+
 static int stepper_row(const char *label, const char *value, const char *dec, const char *inc,
                        Rectangle panel, float px, float yy, Vector2 mp, bool active) {
-    DrawTextEx(fSmall, label, (Vector2){ px, yy + 4 }, 20, 0.3f, TXT);
+    gx_text(fSmall, label, (Vector2){ px, yy + 4 }, 20, 0.3f, TXT);
     float bw = 168, bx = panel.x + panel.width - 22 - bw;
-    Rectangle lb = { bx, yy, 26, 28 }, rb = { bx + bw - 26, yy, 26, 28 };
+    Rectangle lb = { bx, yy, 28, 28 }, rb = { bx + bw - 28, yy, 28, 28 };
     bool hl = active && CheckCollisionPointRec(mp, lb), hr = active && CheckCollisionPointRec(mp, rb);
-    DrawRectangleRounded(lb, 0.4f, 6, hl ? alpha(WHITE, 24) : TRK);
-    DrawRectangleRounded(rb, 0.4f, 6, hr ? alpha(WHITE, 24) : TRK);
-    Vector2 dm = MeasureTextEx(fSmall, dec, 20, 0), im = MeasureTextEx(fSmall, inc, 20, 0);
-    DrawTextEx(fSmall, dec, (Vector2){ lb.x + (26 - dm.x) / 2, yy + 4 }, 20, 0, TXT);
-    DrawTextEx(fSmall, inc, (Vector2){ rb.x + (26 - im.x) / 2, yy + 4 }, 20, 0, TXT);
-    Vector2 nm = MeasureTextEx(fSmall, value, 16, 0.2f);
-    DrawTextEx(fSmall, value, (Vector2){ bx + 26 + (bw - 52 - nm.x) / 2, yy + 6 }, 16, 0.2f, ACCENT);
+    gx_rrect(lb, 7, hl ? alpha(WHITE, 30) : TRK);
+    gx_rrect(rb, 7, hr ? alpha(WHITE, 30) : TRK);
+    stepper_glyph(lb, dec, hl ? TXT : alpha(TXT, 215));
+    stepper_glyph(rb, inc, hr ? TXT : alpha(TXT, 215));
+    // the value is centred between the buttons, and shortened if it cannot fit
+    float room = bw - 56 - 12;
+    float vw = fminf(gx_measure(fSmall, value, 16, 0.2f).x, room);
+    draw_fit(fSmall, value, (Vector2){ bx + 28 + (bw - 56 - vw) / 2, yy + 5 }, 16, 0.2f, ACCENT, room);
     if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { if (hl) return -1; if (hr) return 1; }
     return 0;
 }
 
-static void draw_fit(Font f, const char *txt, Vector2 pos, float size, float sp, Color c, float maxw) {
+static void draw_fit(int f, const char *txt, Vector2 pos, float size, float sp, Color c, float maxw) {
     char buf[1024]; snprintf(buf, sizeof(buf), "%s", txt);
-    if (MeasureTextEx(f, buf, size, sp).x <= maxw) { DrawTextEx(f, buf, pos, size, sp, c); return; }
+    if (gx_measure(f, buf, size, sp).x <= maxw) { gx_text(f, buf, pos, size, sp, c); return; }
     for (int n = (int)strlen(buf); n > 1; n--) {
         buf[n - 1] = 0; char tmp[1032]; snprintf(tmp, sizeof(tmp), "%s…", buf);
-        if (MeasureTextEx(f, tmp, size, sp).x <= maxw) { DrawTextEx(f, tmp, pos, size, sp, c); return; }
+        if (gx_measure(f, tmp, size, sp).x <= maxw) { gx_text(f, tmp, pos, size, sp, c); return; }
     }
-    DrawTextEx(f, buf, pos, size, sp, c);
+    gx_text(f, buf, pos, size, sp, c);
 }
 
-// ---------- vector transport icons (crisp, drawn with primitives) ----------
+// ---------- vector icons (distance-field shapes: crisp at any size or DPI) ----------
+static float IT = 2.0f;   // icon stroke thickness (logical px)
 static void ic_play(float cx, float cy, float r, Color c) {
-    DrawTriangle((Vector2){ cx - r * 0.7f, cy - r }, (Vector2){ cx - r * 0.7f, cy + r }, (Vector2){ cx + r, cy }, c);
+    gx_tri((Vector2){ cx - r * 0.7f, cy - r }, (Vector2){ cx - r * 0.7f, cy + r }, (Vector2){ cx + r, cy }, r * 0.14f, c);
 }
 static void ic_pause(float cx, float cy, float r, Color c) {
     float w = r * 0.46f;
-    DrawRectangleRounded((Rectangle){ cx - r * 0.62f, cy - r, w, 2 * r }, 0.5f, 6, c);
-    DrawRectangleRounded((Rectangle){ cx + r * 0.16f, cy - r, w, 2 * r }, 0.5f, 6, c);
+    gx_rrect((Rectangle){ cx - r * 0.62f, cy - r, w, 2 * r }, w * 0.3f, c);
+    gx_rrect((Rectangle){ cx + r * 0.16f, cy - r, w, 2 * r }, w * 0.3f, c);
 }
 static void ic_prev(float cx, float cy, float r, Color c) {
-    DrawRectangleRounded((Rectangle){ cx - r, cy - r, r * 0.28f, 2 * r }, 0.8f, 4, c);
-    DrawTriangle((Vector2){ cx + r, cy - r }, (Vector2){ cx - r * 0.35f, cy }, (Vector2){ cx + r, cy + r }, c);
+    gx_rrect((Rectangle){ cx - r, cy - r, r * 0.28f, 2 * r }, r * 0.1f, c);
+    gx_tri((Vector2){ cx + r, cy - r }, (Vector2){ cx - r * 0.35f, cy }, (Vector2){ cx + r, cy + r }, r * 0.12f, c);
 }
 static void ic_next(float cx, float cy, float r, Color c) {
-    DrawRectangleRounded((Rectangle){ cx + r - r * 0.28f, cy - r, r * 0.28f, 2 * r }, 0.8f, 4, c);
-    DrawTriangle((Vector2){ cx - r, cy - r }, (Vector2){ cx - r, cy + r }, (Vector2){ cx + r * 0.35f, cy }, c);
+    gx_rrect((Rectangle){ cx + r - r * 0.28f, cy - r, r * 0.28f, 2 * r }, r * 0.1f, c);
+    gx_tri((Vector2){ cx - r, cy - r }, (Vector2){ cx - r, cy + r }, (Vector2){ cx + r * 0.35f, cy }, r * 0.12f, c);
 }
-static float IT = 2.2f;   // icon stroke thickness (1x coords; supersampled ×SS)
 static void ic_gear(float cx, float cy, float r, Color c) {
     for (int k = 0; k < 8; k++) {
-        float a = k * (PI / 4.0f);
-        DrawLineEx((Vector2){ cx + cosf(a) * r * 0.52f, cy + sinf(a) * r * 0.52f },
-                   (Vector2){ cx + cosf(a) * r * 1.05f, cy + sinf(a) * r * 1.05f }, r * 0.42f, c);
+        float a = k * (PI / 4.0f) + PI / 8.0f;
+        gx_line((Vector2){ cx + cosf(a) * r * 0.52f, cy + sinf(a) * r * 0.52f },
+                (Vector2){ cx + cosf(a) * r * 1.05f, cy + sinf(a) * r * 1.05f }, r * 0.40f, c);
     }
-    DrawRing((Vector2){ cx, cy }, r * 0.34f, r * 0.76f, 0, 360, 40, c);   // body + hollow hub
+    gx_arc(cx, cy, r * 0.34f, r * 0.78f, 0, 360, c);   // body + hollow hub
 }
 static void ic_list(float cx, float cy, float r, Color c) {   // playlist: bulleted lines
     for (int i = 0; i < 3; i++) {
         float yy = cy - r * 0.7f + i * r * 0.7f;
-        DrawCircleV((Vector2){ cx - r * 0.86f, yy }, r * 0.15f, c);
-        DrawLineEx((Vector2){ cx - r * 0.5f, yy }, (Vector2){ cx + r, yy }, IT, c);
+        gx_circle(cx - r * 0.86f, yy, r * 0.15f, c);
+        gx_line_round((Vector2){ cx - r * 0.42f, yy }, (Vector2){ cx + r * 0.92f, yy }, IT, c);
     }
 }
 static void ic_cc(float cx, float cy, float r, Color c) {     // subtitles: framed text lines
-    Rectangle b = { cx - r, cy - r * 0.7f, 2 * r, r * 1.4f };
-    DrawRectangleLinesEx(b, IT, c);
-    DrawLineEx((Vector2){ b.x + r * 0.34f, cy - r * 0.16f }, (Vector2){ b.x + b.width - r * 0.34f, cy - r * 0.16f }, IT, c);
-    DrawLineEx((Vector2){ b.x + r * 0.34f, cy + r * 0.30f }, (Vector2){ b.x + b.width - r * 0.85f, cy + r * 0.30f }, IT, c);
+    Rectangle b = { cx - r, cy - r * 0.72f, 2 * r, r * 1.44f };
+    gx_rrect_line(b, 3.0f, IT, c);
+    gx_line_round((Vector2){ b.x + r * 0.42f, cy - r * 0.16f }, (Vector2){ b.x + b.width - r * 0.42f, cy - r * 0.16f }, IT, c);
+    gx_line_round((Vector2){ b.x + r * 0.42f, cy + r * 0.30f }, (Vector2){ b.x + b.width - r * 0.92f, cy + r * 0.30f }, IT, c);
 }
 static void ic_speaker(float cx, float cy, float r, Color c) {
-    DrawRectangleRec((Rectangle){ cx - r, cy - r * 0.34f, r * 0.5f, r * 0.68f }, c);       // box
-    DrawTriangle((Vector2){ cx - r * 0.5f, cy - r * 0.34f }, (Vector2){ cx - r * 0.5f, cy + r * 0.34f }, (Vector2){ cx + r * 0.18f, cy + r }, c);
-    DrawTriangle((Vector2){ cx - r * 0.5f, cy - r * 0.34f }, (Vector2){ cx + r * 0.18f, cy + r }, (Vector2){ cx + r * 0.18f, cy - r }, c);
+    // body + one cone triangle that overlaps it (two abutting triangles would leave a seam)
+    gx_rrect((Rectangle){ cx - r, cy - r * 0.34f, r * 0.62f, r * 0.68f }, r * 0.08f, c);
+    gx_tri((Vector2){ cx - r * 0.86f, cy }, (Vector2){ cx + r * 0.18f, cy - r }, (Vector2){ cx + r * 0.18f, cy + r }, r * 0.08f, c);
 }
 static void ic_audio(float cx, float cy, float r, Color c) {  // speaker + sound waves
     ic_speaker(cx - r * 0.4f, cy, r * 0.86f, c);
-    DrawRing((Vector2){ cx - r * 0.22f, cy }, r * 0.95f, r * 0.95f + IT, -48, 48, 24, c);
-    DrawRing((Vector2){ cx - r * 0.22f, cy }, r * 1.32f, r * 1.32f + IT, -48, 48, 24, c);
+    gx_arc(cx - r * 0.22f, cy, r * 0.95f, r * 0.95f + IT, -48, 48, c);
+    gx_arc(cx - r * 0.22f, cy, r * 1.36f, r * 1.36f + IT, -48, 48, c);
 }
 static void ic_speaker_mute(float cx, float cy, float r, Color c) {
     ic_speaker(cx - r * 0.18f, cy, r * 0.86f, c);
     float wx = cx + r * 0.78f, k = r * 0.42f;
-    DrawLineEx((Vector2){ wx - k, cy - k }, (Vector2){ wx + k, cy + k }, IT, c);
-    DrawLineEx((Vector2){ wx + k, cy - k }, (Vector2){ wx - k, cy + k }, IT, c);
+    gx_line_round((Vector2){ wx - k, cy - k }, (Vector2){ wx + k, cy + k }, IT, c);
+    gx_line_round((Vector2){ wx + k, cy - k }, (Vector2){ wx - k, cy + k }, IT, c);
 }
 static void ic_notes(float cx, float cy, float r, Color c) {  // audio tracks: beamed eighth notes
     float x1 = cx - r * 0.52f, x2 = cx + r * 0.62f;
     float y1 = cy + r * 0.62f, y2 = cy + r * 0.42f;         // note heads (right one higher)
     float t1 = cy - r * 0.62f, t2 = cy - r * 0.82f;         // stem tops
-    DrawCircleV((Vector2){ x1 - r * 0.14f, y1 }, r * 0.32f, c);
-    DrawCircleV((Vector2){ x2 - r * 0.14f, y2 }, r * 0.32f, c);
-    DrawLineEx((Vector2){ x1 + r * 0.12f, y1 }, (Vector2){ x1 + r * 0.12f, t1 }, IT, c);
-    DrawLineEx((Vector2){ x2 + r * 0.12f, y2 }, (Vector2){ x2 + r * 0.12f, t2 }, IT, c);
-    DrawLineEx((Vector2){ x1 + r * 0.12f, t1 }, (Vector2){ x2 + r * 0.12f, t2 }, r * 0.30f, c);   // beam
+    gx_circle(x1 - r * 0.14f, y1, r * 0.32f, c);
+    gx_circle(x2 - r * 0.14f, y2, r * 0.32f, c);
+    gx_line((Vector2){ x1 + r * 0.10f, y1 }, (Vector2){ x1 + r * 0.10f, t1 }, IT, c);
+    gx_line((Vector2){ x2 + r * 0.10f, y2 }, (Vector2){ x2 + r * 0.10f, t2 }, IT, c);
+    gx_line_round((Vector2){ x1 + r * 0.10f, t1 + r * 0.06f }, (Vector2){ x2 + r * 0.10f, t2 + r * 0.06f }, r * 0.30f, c);   // beam
 }
 static void ic_adjust(float cx, float cy, float r, Color c) {  // three sliders (knob per row)
     float kf[3] = { 0.66f, 0.34f, 0.74f };
     for (int i = 0; i < 3; i++) {
         float yy = cy - r * 0.72f + i * r * 0.72f;
-        DrawLineEx((Vector2){ cx - r, yy }, (Vector2){ cx + r, yy }, IT, alpha(c, 170));
-        DrawCircleV((Vector2){ cx - r + 2 * r * kf[i], yy }, r * 0.26f, c);
+        gx_line_round((Vector2){ cx - r * 0.92f, yy }, (Vector2){ cx + r * 0.92f, yy }, IT, alpha(c, 170));
+        gx_circle(cx - r + 2 * r * kf[i], yy, r * 0.27f, c);
     }
 }
 static void ic_full(float cx, float cy, float r, Color c) {   // four corner brackets
     float k = r * 0.62f;
-    DrawLineEx((Vector2){ cx - r, cy - r }, (Vector2){ cx - r + k, cy - r }, IT, c);
-    DrawLineEx((Vector2){ cx - r, cy - r }, (Vector2){ cx - r, cy - r + k }, IT, c);
-    DrawLineEx((Vector2){ cx + r, cy - r }, (Vector2){ cx + r - k, cy - r }, IT, c);
-    DrawLineEx((Vector2){ cx + r, cy - r }, (Vector2){ cx + r, cy - r + k }, IT, c);
-    DrawLineEx((Vector2){ cx - r, cy + r }, (Vector2){ cx - r + k, cy + r }, IT, c);
-    DrawLineEx((Vector2){ cx - r, cy + r }, (Vector2){ cx - r, cy + r - k }, IT, c);
-    DrawLineEx((Vector2){ cx + r, cy + r }, (Vector2){ cx + r - k, cy + r }, IT, c);
-    DrawLineEx((Vector2){ cx + r, cy + r }, (Vector2){ cx + r, cy + r - k }, IT, c);
+    for (int i = 0; i < 4; i++) {
+        float sx = (i & 1) ? 1.0f : -1.0f, sy = (i & 2) ? 1.0f : -1.0f;
+        Vector2 corner = { cx + sx * r, cy + sy * r };
+        gx_line_round(corner, (Vector2){ corner.x - sx * k, corner.y }, IT, c);
+        gx_line_round(corner, (Vector2){ corner.x, corner.y - sy * k }, IT, c);
+    }
+}
+static void ic_cross(float cx, float cy, float k, float thick, Color c) {
+    gx_line_round((Vector2){ cx - k, cy - k }, (Vector2){ cx + k, cy + k }, thick, c);
+    gx_line_round((Vector2){ cx + k, cy - k }, (Vector2){ cx - k, cy + k }, thick, c);
+}
+// The on/off switch used throughout the panels (54x28, knob concentric with the ends).
+static void draw_toggle(float x, float y, bool on) {
+    gx_rrect((Rectangle){ x, y, 54, 28 }, 14, on ? ACCENT : TRK);
+    gx_circle(on ? x + 40 : x + 14, y + 14, 10, on ? BG1 : alpha(TXT, 215));
+}
+// One slider gesture at a time: a press on a track captures it until release, so
+// a drag keeps following the cursor off the track and never bleeds into the
+// slider above or below it.
+static int g_slider = 0;
+static bool slider_drag(int id, Rectangle hit, Vector2 mp, bool active) {
+    if (g_slider == 0 && active && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(mp, hit)) g_slider = id;
+    return g_slider == id && IsMouseButtonDown(MOUSE_BUTTON_LEFT);
+}
+// Soft plate behind a hovered / active icon button.
+static void plate(Rectangle r, float grow, Color c) {
+    Rectangle p = { r.x - grow, r.y - grow, r.width + 2 * grow, r.height + 2 * grow };
+    gx_rrect(p, fminf(p.width, p.height) * 0.3f, c);
 }
 
 // ---------- adjustment shader ----------
@@ -383,6 +430,7 @@ static double g_last_activity = 0;
 static char   g_osd[128]; static double g_osd_until = 0;
 static char   g_note[192]; static double g_note_until = 0;   // top-right "added" toast
 static bool   g_menu_open = false; static Vector2 g_menu_pos; // right-click context menu
+static bool   g_shot = false;                                 // TIVI_SHOT dev hook (offscreen render, no side effects)
 static bool   g_quit = false;                                 // menu "Exit" → leave main loop
 static double g_center_flash = 0;    // play/pause flash timer
 static bool   g_center_play = false;
@@ -923,6 +971,21 @@ __declspec(dllimport) long __stdcall SetCurrentProcessExplicitAppUserModelID(con
 #endif
 
 // ---------- main ----------
+// UI scale: logical units -> device pixels. Windows reports the monitor's DPI
+// scale while the window itself is sized in pixels, so the UI follows it. On
+// macOS the OS scales a point-sized framebuffer for us (TIVI_UI_SCALE overrides).
+static float ui_scale(void) {
+    static float forced = -1;
+    if (forced < 0) { const char *e = getenv("TIVI_UI_SCALE"); forced = e ? (float)atof(e) : 0; }
+    if (forced >= 0.5f) return forced > 4 ? 4 : forced;
+#ifdef _WIN32
+    float d = GetWindowScaleDPI().x;
+    return d < 1 ? 1 : d > 4 ? 4 : d;
+#else
+    return 1.0f;
+#endif
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     // Stable shell identity. forge.toml stamps the same id on the installed
@@ -945,31 +1008,40 @@ int main(int argc, char **argv) {
         }
     }
 
+    // Dev hook: TIVI_SHOT renders the UI offscreen into a PNG and exits. It runs
+    // hidden, muted, beside a running tivi, and leaves no trace in the config.
+    g_shot = getenv("TIVI_SHOT") != NULL;
+
     // single instance: forward files to a running tivi and bow out
-    if (!singleinst_acquire()) {
+    if (!g_shot && !singleinst_acquire()) {
         bool sent = false;
         for (int i = 1; i < argn; i++) if (args[i][0] != '-' && singleinst_send_file(args[i])) sent = true;
         if (!sent) singleinst_send_focus();
         return 0;
     }
-    singleinst_listen_start();
+    if (!g_shot) singleinst_listen_start();
     os_open_files_handler_install();   // Finder "Open With" → the same queue
 
     viconfig_load(&CFG);
     watch_load();
     menubar_init(TIVI_VERSION);
-    menubar_set_enabled(CFG.hisashi_menubar);
+    menubar_set_enabled(CFG.hisashi_menubar && !g_shot);
     g_volume = CFG.volume; g_aot = CFG.always_on_top; g_subs_on = CFG.subtitles_enabled; g_letterbox_black = CFG.letterbox_black;
     g_click_pause = CFG.click_pause;
-    apply_theme(CFG.theme);
+    apply_theme(CFG.theme < 0 ? NTHEMES : CFG.theme);   // stored -1 = Adaptive, so adding themes never renumbers it
+    if (g_shot && getenv("TIVI_SHOT_THEME")) apply_theme(atoi(getenv("TIVI_SHOT_THEME")));
 
     playlist_init(&PL);
-    SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_WINDOW_UNDECORATED | FLAG_MSAA_4X_HINT | FLAG_VSYNC_HINT);
+    SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_WINDOW_UNDECORATED | FLAG_VSYNC_HINT
+                   | (g_shot ? FLAG_WINDOW_HIDDEN : 0));
     SetTraceLogLevel(LOG_WARNING);
     int initW = (CFG.has_win && CFG.win_w > 200) ? CFG.win_w : 1024;
     int initH = (CFG.has_win && CFG.win_h > 150) ? CFG.win_h : 600;
+    if (g_shot && getenv("TIVI_SHOT_SIZE")) sscanf(getenv("TIVI_SHOT_SIZE"), "%dx%d", &initW, &initH);
     InitWindow(initW, initH, "tivi");
-    SetWindowMinSize(480, 320);
+    float S = ui_scale();                              // tracked per frame; it changes with the monitor
+    if (!CFG.has_win && !g_shot && S != 1.0f) SetWindowSize((int)(initW * S), (int)(initH * S));
+    SetWindowMinSize((int)(480 * S), (int)(320 * S));
     SetTargetFPS(60);
     SetExitKey(0);
     InitAudioDevice();
@@ -981,26 +1053,16 @@ int main(int argc, char **argv) {
     // Aero snap: the top bar acts as a native caption (drag-to-edge snap, Win+Arrow,
     // snap layouts) and the 6px edges as native resize borders. The reserved zones
     // mirror the UI layout: 84px = "+" button area, 154px = pin/min/max/close.
-    os_enable_snap(hwnd, 84, 154, 48, 6);
+    os_enable_snap(hwnd, (int)(84 * S), (int)(154 * S), (int)(48 * S), (int)(6 * S));
     if (CFG.has_win) SetWindowPosition(CFG.win_x, CFG.win_y);
     if (g_aot) SetWindowState(FLAG_WINDOW_TOPMOST);
 
     set_app_icon();
 
-    // fonts (loaded at 2x for crisp downscaled text) with Latin + Turkish coverage
-    static int cps[640]; int cpc = 0;
-    for (int c = 0x20; c <= 0x24F; c++) cps[cpc++] = c;
-    static const int extra[] = { 0x2026, 0x2022, 0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D };
-    for (unsigned i = 0; i < sizeof(extra) / sizeof(extra[0]); i++) cps[cpc++] = extra[i];
-    fBig   = load_ui_font(UI_SEMIBOLD, (int)(sizeof(UI_SEMIBOLD)/sizeof(UI_SEMIBOLD[0])), 64, cps, cpc);
-    fUI    = load_ui_font(UI_REGULAR,  (int)(sizeof(UI_REGULAR)/sizeof(UI_REGULAR[0])),  40, cps, cpc);
-    fSmall = load_ui_font(UI_REGULAR,  (int)(sizeof(UI_REGULAR)/sizeof(UI_REGULAR[0])),  30, cps, cpc);
-    if (fBig.texture.id == 0) fBig = GetFontDefault();
-    if (fUI.texture.id == 0)  fUI = GetFontDefault();
-    if (fSmall.texture.id == 0) fSmall = GetFontDefault();
-    SetTextureFilter(fBig.texture, TEXTURE_FILTER_BILINEAR);
-    SetTextureFilter(fUI.texture, TEXTURE_FILTER_BILINEAR);
-    SetTextureFilter(fSmall.texture, TEXTURE_FILTER_BILINEAR);
+    gx_init();
+    gx_font_face(GX_SEMIBOLD, UI_SEMIBOLD, (int)(sizeof(UI_SEMIBOLD) / sizeof(UI_SEMIBOLD[0])));
+    gx_font_face(GX_REGULAR,  UI_REGULAR,  (int)(sizeof(UI_REGULAR) / sizeof(UI_REGULAR[0])));
+    gx_set_scale(S);
 
     adjShader = LoadShaderFromMemory(NULL, FS_ADJUST);
     locBright = GetShaderLocation(adjShader, "u_bright");
@@ -1044,16 +1106,27 @@ int main(int argc, char **argv) {
         else if (!getenv("TIVI_SHOT_PLAIN")) g_panel = PANEL_SETTINGS;       // PLAIN=1 → playback view, no panel
         if (getenv("TIVI_SHOT_SCROLL")) g_set_scroll = g_pnl_scroll = (float)atoi(getenv("TIVI_SHOT_SCROLL")); }
 
-    // Supersampled render target: the whole UI is drawn at SS× then downscaled with
-    // bilinear filtering, giving smooth anti-aliasing on every shape, icon and glyph.
-    RenderTexture2D target = LoadRenderTexture(GetScreenWidth() * SS, GetScreenHeight() * SS);
-    SetTextureFilter(target.texture, TEXTURE_FILTER_BILINEAR);
+    RenderTexture2D shot_rt = { 0 };                  // TIVI_SHOT draws here instead of the (hidden) window
 
     while (!WindowShouldClose() && !g_quit) {
         double dt = GetFrameTime();
         double now = GetTime();
-        int W = GetScreenWidth(), H = GetScreenHeight();
-        Vector2 mp = GetMousePosition();
+        {   // follow the monitor's DPI scale (window dragged to another display)
+            float ns = ui_scale();
+            if (ns != S) {
+                S = ns;
+                SetWindowMinSize((int)(480 * S), (int)(320 * S));
+                os_snap_zones((int)(84 * S), (int)(154 * S), (int)(48 * S), (int)(6 * S));
+            }
+            gx_set_scale(S);
+        }
+        // Everything below is laid out in logical units; S maps them to pixels.
+        if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) g_slider = 0;
+        // a playlist press that was never released over the panel must not linger
+        if (g_panel != PANEL_PLAYLIST || (!IsMouseButtonDown(MOUSE_BUTTON_LEFT) && !IsMouseButtonReleased(MOUSE_BUTTON_LEFT)))
+            g_q_press = g_q_drag = g_q_target = -1;
+        float W = GetScreenWidth() / S, H = GetScreenHeight() / S;
+        Vector2 mp = GetMousePosition(); mp.x /= S; mp.y /= S;
         bool open = player_is_open(P);
         bool playing = open && player_is_playing(P);
 
@@ -1067,6 +1140,7 @@ int main(int argc, char **argv) {
         }
 
         player_update(P, dt);
+        if (g_shot) player_set_volume(P, 0);
 
         // ---- publish to the OS "now playing" session (media flyout / Now Playing) ----
         {
@@ -1135,12 +1209,12 @@ int main(int argc, char **argv) {
 
         // ---- forwarded files from a 2nd launch ----
         { char fwd[4096]; int firstNew = -1, fwdAdded = 0;
-          while (singleinst_poll_file(fwd, sizeof fwd)) { playlist_add(&PL, fwd); if (firstNew < 0) firstNew = playlist_count(&PL) - 1; fwdAdded++; }
+          while (!g_shot && singleinst_poll_file(fwd, sizeof fwd)) { playlist_add(&PL, fwd); if (firstNew < 0) firstNew = playlist_count(&PL) - 1; fwdAdded++; }
           if (firstNew >= 0) play_index(firstNew);
           if (fwdAdded == 1)      note("Added  %s", GetFileName(PL.paths[playlist_count(&PL) - 1]));
           else if (fwdAdded > 1)  note("Added %d files", fwdAdded);
           if (fwdAdded == 1 && playlist_count(&PL) == 1 && player_is_open(P)) autoqueue_siblings(playlist_current(&PL));
-          if (singleinst_poll_focus()) os_focus_window(hwnd); }
+          if (!g_shot && singleinst_poll_focus()) os_focus_window(hwnd); }
 
         // ---- drag & drop ----
         if (IsFileDropped()) {
@@ -1163,30 +1237,55 @@ int main(int argc, char **argv) {
 
         // ---- layout ----
         float TBH = 48, CBH = 130;
-        Rectangle ctrlbar = { 0, (float)H - CBH, (float)W, CBH };
-        float pad = 24;
+        #define PXSNAP(v) (roundf((v) * S) / S)            /* keep anchors on whole device pixels */
+        Rectangle ctrlbar = { 0, PXSNAP(H - CBH), W, CBH };
+        float pad = (W < 620) ? 14 : 24;
         Rectangle seekR = { pad, ctrlbar.y + 30, W - 2 * pad, 6 };
-        int midx = W / 2;
         float ty = ctrlbar.y + 90;
-        Rectangle playR = { (float)midx - 27, ty - 27, 54, 54 };
-        Rectangle prevR = { (float)midx - 96, ty - 20, 40, 40 };
-        Rectangle nextR = { (float)midx + 56, ty - 20, 40, 40 };
+        // The bar holds three groups — volume, transport, panel buttons. A fixed
+        // layout overlaps itself in a narrow window, so it tightens in steps:
+        // closer buttons, a shorter volume slider, then no slider at all.
+        float BS = 36, pitch = 52, volW = 140, reach = 96;   // reach: play centre -> outer edge of prev/next
+        for (int step = 0; step < 6; step++) {
+            float left = pad + 36 + (volW > 0 ? 12 + volW : 0), right = BS + 5 * pitch;
+            if (left + 18 + 2 * reach + 18 + right + pad <= W) break;
+            switch (step) {
+                case 0: pitch = 46; break;
+                case 1: volW = 96; break;
+                case 2: pitch = 42; reach = 82; break;
+                case 3: volW = 60; break;
+                case 4: volW = 0; break;
+                default: pitch = 38; reach = 74; break;
+            }
+        }
+        bool hasVol = volW > 0;
         Rectangle muteR = { pad + 4, ty - 16, 32, 32 };
-        Rectangle volR  = { pad + 48, ty - 3, 140, 7 };
+        Rectangle volR  = { pad + 48, ty - 3, volW, 7 };
+        Rectangle volHit = { volR.x - 4, volR.y - 10, hasVol ? volR.width + 8 : 0, 24 };
         // right-side buttons
-        float BS = 36, BGAP = 52, bx = W - pad - BS;
-        Rectangle fullR = { bx, ty - BS / 2, BS, BS };   bx -= BGAP;
-        Rectangle setR  = { bx, ty - BS / 2, BS, BS };   bx -= BGAP;
-        Rectangle plR   = { bx, ty - BS / 2, BS, BS };   bx -= BGAP;
-        Rectangle adjR  = { bx, ty - BS / 2, BS, BS };   bx -= BGAP;
-        Rectangle audR  = { bx, ty - BS / 2, BS, BS };   bx -= BGAP;
+        float bx = PXSNAP(W - pad - BS);
+        Rectangle fullR = { bx, ty - BS / 2, BS, BS };   bx -= pitch;
+        Rectangle setR  = { bx, ty - BS / 2, BS, BS };   bx -= pitch;
+        Rectangle plR   = { bx, ty - BS / 2, BS, BS };   bx -= pitch;
+        Rectangle adjR  = { bx, ty - BS / 2, BS, BS };   bx -= pitch;
+        Rectangle audR  = { bx, ty - BS / 2, BS, BS };   bx -= pitch;
         Rectangle ccR   = { bx, ty - BS / 2, BS, BS };
+        // transport: centred in the window while it fits between its neighbours
+        float midx = W / 2;
+        { float lo = (hasVol ? volR.x + volR.width : muteR.x + muteR.width) + 14 + reach, hi = ccR.x - 14 - reach;
+          if (midx > hi) midx = hi;
+          if (midx < lo) midx = lo;
+          midx = PXSNAP(midx); }
+        Rectangle playR = { midx - 27, ty - 27, 54, 54 };
+        Rectangle prevR = { midx - reach, ty - 20, 40, 40 };
+        Rectangle nextR = { midx + reach - 40, ty - 20, 40, 40 };
         // top bar buttons
         Rectangle openR  = { pad, 12, 28, 26 };
-        Rectangle closeR = { W - 38, 12, 26, 26 };
-        Rectangle maxR   = { W - 74, 12, 26, 26 };
-        Rectangle minR   = { W - 110, 12, 26, 26 };
-        Rectangle aotR   = { W - 146, 12, 26, 26 };
+        float wbx = PXSNAP(W - 38);
+        Rectangle closeR = { wbx, 12, 26, 26 };
+        Rectangle maxR   = { wbx - 36, 12, 26, 26 };
+        Rectangle minR   = { wbx - 72, 12, 26, 26 };
+        Rectangle aotR   = { wbx - 108, 12, 26, 26 };
 
         // ---- activity / controls visibility ----
         bool moved = (fabsf(mp.x - lastMouse.x) + fabsf(mp.y - lastMouse.y)) > 1.5f;
@@ -1251,6 +1350,10 @@ int main(int argc, char **argv) {
         { static int shot_menu = -1;   // dev hook: force the menu open for a screenshot
           if (shot_menu < 0) shot_menu = getenv("TIVI_SHOT_MENU") ? 1 : 0;
           if (shot_menu && shot_frame > 0) { g_menu_open = true; g_menu_pos = (Vector2){ W * 0.36f, H * 0.34f }; } }
+        if (g_shot && getenv("TIVI_SHOT_TOAST")) {   // dev hook: keep both toasts up for the screenshot
+            snprintf(g_osd, sizeof g_osd, "Volume 85%%"); g_osd_until = now + 1;
+            snprintf(g_note, sizeof g_note, "Added  A long file name that has to be shortened to fit - S01E01 - 1080p.mkv"); g_note_until = now + 1;
+        }
         // layout (shared by input below and drawing later this frame)
         const char *menuLbl[8]; bool menuDot[8]; int menuN = 0;
         Rectangle menuR = { 0 };
@@ -1265,7 +1368,7 @@ int main(int argc, char **argv) {
             menuLbl[menuN] = "Settings";                           menuDot[menuN++] = (g_panel == PANEL_SETTINGS);
             menuLbl[menuN] = "Exit tivi";                          menuDot[menuN++] = false;
             float mw = 0;
-            for (int i = 0; i < menuN; i++) { float w2 = MeasureTextEx(fSmall, menuLbl[i], 19, 0.3f).x; if (w2 > mw) mw = w2; }
+            for (int i = 0; i < menuN; i++) { float w2 = gx_measure(fSmall, menuLbl[i], 19, 0.3f).x; if (w2 > mw) mw = w2; }
             mw += 64;
             float mh = menuN * menuRowH + menuPad * 2;
             menuR = (Rectangle){ fminf(g_menu_pos.x, W - mw - 8), fminf(g_menu_pos.y, H - mh - 8), mw, mh };
@@ -1315,7 +1418,7 @@ int main(int argc, char **argv) {
                     if (dur > 0) { double t = (mp.x - seekR.x) / seekR.width; player_seek(P, clampf((float)t, 0, 1) * dur); }
                     consumed = true;
                 }
-                else if (CheckCollisionPointRec(mp, (Rectangle){ volR.x - 4, volR.y - 10, volR.width + 8, 24 })) {
+                else if (CheckCollisionPointRec(mp, volHit)) {
                     set_volume(2.0f * (mp.x - volR.x) / volR.width); consumed = true;   // slider spans 0..200%
                 }
             }
@@ -1332,7 +1435,8 @@ int main(int argc, char **argv) {
             double dur = player_duration(P);
             seek_last = (dur > 0) ? clampf((mp.x - seekR.x) / seekR.width, 0, 1) * dur : -1;
         }
-        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !menuAte && ctl && CheckCollisionPointRec(mp, (Rectangle){ volR.x - 4, volR.y - 10, volR.width + 8, 24 })) vol_drag = true;
+        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !menuAte && ctl && CheckCollisionPointRec(mp, volHit)) vol_drag = true;
+        if (!hasVol) vol_drag = false;
         if (seek_drag) {
             if (IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
                 double dur = player_duration(P);
@@ -1357,8 +1461,8 @@ int main(int argc, char **argv) {
         // panel interactions (handled in draw section via helper) — compute panel rect
         Rectangle panelR = { 0 };
         if (g_panel != PANEL_NONE) {
-            float pw = (float)(W < 860 ? W - 40 : 430);
-            panelR = (Rectangle){ W - pw - 12, TBH + 10, pw, H - TBH - CBH - 24 };
+            float pw = (W < 860) ? fminf(W - 24, 430) : 430;
+            panelR = (Rectangle){ PXSNAP(W - pw - 12), TBH + 10, pw, PXSNAP(H - TBH - CBH - 24) };
         }
 
         // ---- click on video → play/pause; double-click → fullscreen ----
@@ -1449,17 +1553,17 @@ int main(int argc, char **argv) {
             }
         }
 
-        // ====== DRAW (into a supersampled target → smooth AA on everything) ======
-        int tw = W * SS, th = H * SS;
-        if (!g_resizing && (target.texture.width != tw || target.texture.height != th)) {
-            UnloadRenderTexture(target);
-            target = LoadRenderTexture(tw, th);
-            SetTextureFilter(target.texture, TEXTURE_FILTER_BILINEAR);
-        }
-        BeginTextureMode(target);
+        // ====== DRAW (native resolution; gx anti-aliases every shape and glyph) ======
+        if (g_shot) {
+            if (shot_rt.texture.width != GetScreenWidth() || shot_rt.texture.height != GetScreenHeight()) {
+                if (shot_rt.id) UnloadRenderTexture(shot_rt);
+                shot_rt = LoadRenderTexture(GetScreenWidth(), GetScreenHeight());
+            }
+            BeginTextureMode(shot_rt);
+        } else BeginDrawing();
         ClearBackground((open && player_has_video(P) && g_letterbox_black) ? BLACK : BG1);
         rlPushMatrix();
-        rlScalef((float)SS, (float)SS, 1.0f);
+        rlScalef(S, S, 1.0f);
 
         // video rect (letterboxed)
         Rectangle vr = { 0, 0, 0, 0 };
@@ -1517,9 +1621,11 @@ int main(int argc, char **argv) {
                 }
             }
             float vw = (float)player_video_width(P), vh = (float)player_video_height(P);
-            float scale = fminf(W / vw, H / vh);
-            float dw = vw * scale, dh = vh * scale;
-            vr = (Rectangle){ (W - dw) / 2, (H - dh) / 2, dw, dh };
+            // letterbox in device pixels, so the picture's edges land on whole pixels
+            float fbw = (float)GetScreenWidth(), fbh = (float)GetScreenHeight();
+            float scale = fminf(fbw / vw, fbh / vh);
+            float dw = roundf(vw * scale), dh = roundf(vh * scale);
+            vr = (Rectangle){ roundf((fbw - dw) / 2) / S, roundf((fbh - dh) / 2) / S, dw / S, dh / S };
             if (planar) {
                 apply_adjustments_uniforms();
                 int conv = 1;
@@ -1544,14 +1650,17 @@ int main(int argc, char **argv) {
                 DrawTexturePro(vtex, (Rectangle){ 0, 0, (float)vtex_w, (float)vtex_h }, vr, (Vector2){ 0, 0 }, 0, WHITE);
                 EndShaderMode();
             }
-            // subtitles over the video rect. When the control bar is up, draw the
-            // overlay into a rect lifted above it so subs clear the buttons (VLC-style).
+            // subtitles over the video rect. When the control bar is up, the overlay
+            // slides up so subs clear the buttons (VLC-style). It moves as a whole:
+            // squeezing it into a shorter rect would squash the glyphs.
             if (g_subs_on) {
                 Rectangle svr = vr;
-                if (ctl) {
-                    float overlap = (vr.y + vr.height) - (H - CBH);
-                    if (overlap > 0) svr.height = vr.height - (overlap + 14);
-                    if (svr.height < vr.height * 0.5f) svr.height = vr.height * 0.5f;
+                {
+                    static float lift = 0;
+                    float overlap = (vr.y + vr.height) - (H - CBH), want = 0;
+                    if (ctl && overlap > 0) want = fminf(overlap + 14, vr.height * 0.5f);
+                    lift = approach(lift, want, (float)dt);
+                    svr.y -= roundf(lift * S) / S;
                 }
                 if (g_sub_source == SUB_EMBEDDED && player_sub_is_bitmap(P)) {
                     uint8_t *sb; int sw, sh;
@@ -1561,7 +1670,7 @@ int main(int argc, char **argv) {
                     // Render the libass overlay at the on-screen video size (not the
                     // video's native size) so glyphs rasterize at display resolution —
                     // crisp AA like VLC instead of a stretched low-res bitmap.
-                    subs_set_size(SUB, (int)vr.width, (int)vr.height);
+                    subs_set_size(SUB, (int)(vr.width * S + 0.5f), (int)(vr.height * S + 0.5f));
                     uint8_t *sr; int sw, sh; bool sch;
                     // A positive delay shows subtitles later, i.e. renders the line
                     // that belongs to an earlier moment in the file.
@@ -1574,128 +1683,178 @@ int main(int argc, char **argv) {
             }
         } else {
             // placeholder
-            DrawRectangleGradientV(0, 0, W, H, BG0, BG1);
-            DrawRectangleRounded((Rectangle){ W / 2.0f - 56, H / 2.0f - 96, 112, 112 }, 0.3f, 48, ACCENT);
-            DrawTriangle((Vector2){ W / 2.0f - 16, H / 2.0f - 66 }, (Vector2){ W / 2.0f - 16, H / 2.0f - 8 }, (Vector2){ W / 2.0f + 30, H / 2.0f - 37 }, BG1);
+            gx_grad_v((Rectangle){ 0, 0, W, H }, BG0, BG1);
+            { float bx0 = PXSNAP(W / 2.0f - 56), by0 = PXSNAP(H / 2.0f - 96);
+              gx_rrect((Rectangle){ bx0, by0, 112, 112 }, 26, ACCENT);
+              ic_play(bx0 + 59, by0 + 56, 26, BG1); }
             const char *t1 = (open && !player_has_video(P)) ? player_title(P)
                            : (open ? "Loading…" : "Drop a video to begin");
-            Vector2 m1 = MeasureTextEx(fBig, t1, 48, 0.3f);
+            Vector2 m1 = gx_measure(fBig, t1, 48, 0.3f);
             draw_fit(fBig, t1, (Vector2){ (W - fminf(m1.x, W - 80)) / 2, H / 2.0f + 48 }, 48, 0.3f, TXT, W - 80);
             const char *t2 = (open && !player_has_video(P)) ? "Audio — no video stream" : "or press O / the + button to open files";
-            Vector2 m2 = MeasureTextEx(fSmall, t2, 21, 0.3f);
-            DrawTextEx(fSmall, t2, (Vector2){ (W - m2.x) / 2, H / 2.0f + 112 }, 21, 0.3f, MUT);
+            Vector2 m2 = gx_measure(fSmall, t2, 21, 0.3f);
+            gx_text(fSmall, t2, (Vector2){ (W - m2.x) / 2, H / 2.0f + 112 }, 21, 0.3f, MUT);
         }
 
         // center play/pause flash
         if (now - g_center_flash < 0.5) {
             float k = 1.0f - (float)((now - g_center_flash) / 0.5);
             Color cc = alpha(BG1, (unsigned char)(150 * k));
-            scircle(W / 2.0f, H / 2.0f, 52, cc);
+            gx_circle(W / 2.0f, H / 2.0f, 52, cc);
             if (g_center_play) ic_play(W / 2.0f + 4, H / 2.0f, 22, afade(TXT, k)); else ic_pause(W / 2.0f, H / 2.0f, 20, afade(TXT, k));
         }
 
         // ---- top bar overlay ----
         float ca = g_ctrl;
         if (ca > 0.01f) {
-            DrawRectangleGradientV(0, 0, W, (int)TBH + 30, afade(BG1, 0.80f * ca), afade(BG1, 0.0f));
-            // wordmark + filename
-            DrawTextEx(fUI, "tivi", (Vector2){ openR.x + 40, 11 }, 26, 2.0f, afade(ACCENT, ca));
-            if (open) draw_fit(fSmall, player_title(P), (Vector2){ openR.x + 112, 15 }, 20, 0.2f, afade(MUT, ca), W * 0.5f);
+            gx_grad_v((Rectangle){ 0, 0, W, TBH + 30 }, afade(BG1, 0.80f * ca), afade(BG1, 0.0f));
+            // wordmark + filename (the name gets whatever room the window buttons leave)
+            gx_text(fUI, "tivi", (Vector2){ openR.x + 40, 11 }, 26, 2.0f, afade(ACCENT, ca));
+            float titleW = aotR.x - 18 - (openR.x + 112);
+            if (open && titleW > 48) draw_fit(fSmall, player_title(P), (Vector2){ openR.x + 112, 15 }, 20, 0.2f, afade(MUT, ca), titleW);
             // open +
-            Color co = afade(CheckCollisionPointRec(mp, openR) ? TXT : MUT, ca);
+            bool hOpen = CheckCollisionPointRec(mp, openR);
+            Color co = afade(hOpen ? TXT : MUT, ca);
             float ox = openR.x + 13, oy = openR.y + 13;
-            DrawRing((Vector2){ ox, oy }, 9.5f, 11.5f, 0, 360, 32, co);
-            DrawLineEx((Vector2){ ox, oy - 5.5f }, (Vector2){ ox, oy + 5.5f }, IT, co);
-            DrawLineEx((Vector2){ ox - 5.5f, oy }, (Vector2){ ox + 5.5f, oy }, IT, co);
+            gx_arc(ox, oy, 9.5f, 11.5f, 0, 360, co);
+            gx_line_round((Vector2){ ox, oy - 5 }, (Vector2){ ox, oy + 5 }, IT, co);
+            gx_line_round((Vector2){ ox - 5, oy }, (Vector2){ ox + 5, oy }, IT, co);
+            // window buttons: a soft plate under the cursor, red for close
+            Rectangle wb[4] = { aotR, minR, maxR, closeR };
+            for (int i = 0; i < 4; i++)
+                if (CheckCollisionPointRec(mp, wb[i]))
+                    plate(wb[i], 3, afade(i == 3 ? (Color){ 214, 72, 58, 235 } : alpha(WHITE, 26), ca));
             // always-on-top pin
             Color ca1 = afade(g_aot ? ACCENT : (CheckCollisionPointRec(mp, aotR) ? TXT : MUT), ca);
             float ax = aotR.x + 13, ay = aotR.y + 13;
-            DrawLineEx((Vector2){ ax - 8, ay + 4 }, (Vector2){ ax + 8, ay + 4 }, IT, ca1);
-            DrawLineEx((Vector2){ ax, ay - 6 }, (Vector2){ ax, ay + 4 }, IT, ca1);
-            DrawCircleV((Vector2){ ax, ay - 6 }, 3.0f, ca1);
-            // minimize
+            gx_line_round((Vector2){ ax - 6, ay + 5 }, (Vector2){ ax + 6, ay + 5 }, IT, ca1);
+            gx_line((Vector2){ ax, ay - 4 }, (Vector2){ ax, ay + 5 }, IT, ca1);
+            gx_circle(ax, ay - 4, 3.4f, ca1);
+            // minimize / maximize-or-restore / close — hairline glyphs like native captions
+            const float WT = 1.2f;
             Color cm = afade(CheckCollisionPointRec(mp, minR) ? TXT : MUT, ca);
-            DrawLineEx((Vector2){ minR.x + 6, minR.y + 15 }, (Vector2){ minR.x + 20, minR.y + 15 }, IT, cm);
-            // maximize
+            gx_line((Vector2){ minR.x + 7, minR.y + 13 }, (Vector2){ minR.x + 19, minR.y + 13 }, WT, cm);
             Color cx = afade(CheckCollisionPointRec(mp, maxR) ? TXT : MUT, ca);
-            DrawRectangleLinesEx((Rectangle){ maxR.x + 6, maxR.y + 6, 14, 14 }, 1.6f, cx);
-            // close
-            Color cc2 = afade(CheckCollisionPointRec(mp, closeR) ? (Color){ 235, 110, 90, 255 } : MUT, ca);
-            DrawLineEx((Vector2){ closeR.x + 6, closeR.y + 6 }, (Vector2){ closeR.x + 20, closeR.y + 20 }, 1.9f, cc2);
-            DrawLineEx((Vector2){ closeR.x + 20, closeR.y + 6 }, (Vector2){ closeR.x + 6, closeR.y + 20 }, 1.9f, cc2);
+            if (g_maximized || g_fullscreen || os_is_zoomed(hwnd)) {   // restore: a window in front of another
+                gx_rrect_line((Rectangle){ maxR.x + 7, maxR.y + 10, 9, 9 }, 1.5f, WT, cx);
+                gx_line((Vector2){ maxR.x + 10, maxR.y + 7.5f }, (Vector2){ maxR.x + 19, maxR.y + 7.5f }, WT, cx);
+                gx_line((Vector2){ maxR.x + 18.5f, maxR.y + 7 }, (Vector2){ maxR.x + 18.5f, maxR.y + 16 }, WT, cx);
+            } else gx_rrect_line((Rectangle){ maxR.x + 7, maxR.y + 7, 12, 12 }, 1.5f, WT, cx);
+            bool hClose = CheckCollisionPointRec(mp, closeR);
+            ic_cross(closeR.x + 13, closeR.y + 13, 5.5f, 1.4f, afade(hClose ? WHITE : MUT, ca));
         }
 
         // ---- bottom control bar overlay ----
         if (ca > 0.01f) {
-            DrawRectangleGradientV(0, (int)ctrlbar.y - 24, W, (int)CBH + 24, afade(BG1, 0.0f), afade(BG1, 0.86f * ca));
+            gx_grad_v((Rectangle){ 0, ctrlbar.y - 24, W, H - ctrlbar.y + 24 }, afade(BG1, 0.0f), afade(BG1, 0.86f * ca));
             // seek bar
             double dur = player_duration(P), pos = player_position(P);
             float t = (dur > 0) ? (float)(pos / dur) : 0; t = clampf(t, 0, 1);
-            DrawRectangleRounded(seekR, 1, 6, afade(TRK, ca));
-            DrawRectangleRounded((Rectangle){ seekR.x, seekR.y, seekR.width * t, seekR.height }, 1, 6, afade(ACCENT, ca));
-            bool seekHover = CheckCollisionPointRec(mp, (Rectangle){ seekR.x - 4, seekR.y - 12, seekR.width + 8, 28 });
-            scircle(seekR.x + seekR.width * t, seekR.y + 3, (seekHover || seek_drag) ? 9 : 6, afade(TXT, ca));
+            Rectangle seekHit = { seekR.x - 4, seekR.y - 12, seekR.width + 8, 28 };
+            bool seekHover = ctl && CheckCollisionPointRec(mp, seekHit);
+            static float seekGrow = 0;                      // knob eases out under the cursor
+            seekGrow = approach(seekGrow, (seekHover || seek_drag) ? 1.0f : 0.0f, (float)dt);
+            gx_rrect(seekR, 3, afade(TRK, ca));
+            gx_rrect((Rectangle){ seekR.x, seekR.y, seekR.width * t, seekR.height }, 3, afade(ACCENT, ca));
+            gx_circle(seekR.x + seekR.width * t, seekR.y + 3, 6 + 3 * seekGrow, afade(TXT, ca));
+            if ((seekHover || seek_drag) && dur > 0) {      // the time under the cursor
+                float ht = clampf((mp.x - seekR.x) / seekR.width, 0, 1);
+                char hb[24]; fmt_time(ht * dur, hb, sizeof hb);
+                Vector2 hm = gx_measure(fSmall, hb, 16, 0.2f);
+                Rectangle tip = { seekR.x + seekR.width * ht - hm.x / 2 - 9, seekR.y - 36, hm.x + 18, 26 };
+                tip.x = clampf(tip.x, 6, W - 6 - tip.width);
+                gx_rrect(tip, 8, afade(alpha(BG1, 235), ca));
+                text_center(fSmall, hb, tip, 16, 0.2f, afade(TXT, ca));
+            }
             char tl[24], tr[24]; fmt_time(pos, tl, sizeof tl); fmt_time(dur, tr, sizeof tr);
             char tb[52]; snprintf(tb, sizeof tb, "%s / %s", tl, tr);
-            DrawTextEx(fSmall, tb, (Vector2){ pad, seekR.y + 11 }, 19, 0.3f, afade(MUT, ca));
-            if (player_speed(P) != 1.0) { char sp[16]; snprintf(sp, sizeof sp, "%.2fx", player_speed(P)); Vector2 mw = MeasureTextEx(fSmall, sp, 19, 0.3f); DrawTextEx(fSmall, sp, (Vector2){ (W - mw.x) / 2, seekR.y + 11 }, 19, 0.3f, afade(ACCENT, ca)); }
+            gx_text(fSmall, tb, (Vector2){ pad, seekR.y + 11 }, 19, 0.3f, afade(MUT, ca));
+            if (player_speed(P) != 1.0) {
+                char sp[16]; snprintf(sp, sizeof sp, "%.2fx", player_speed(P));
+                Vector2 mw = gx_measure(fSmall, sp, 19, 0.3f);
+                gx_text(fSmall, sp, (Vector2){ W - pad - mw.x, seekR.y + 11 }, 19, 0.3f, afade(ACCENT, ca));
+            }
 
             // transport
-            scircle((float)midx, ty, 27, afade(ACCENT, ca));
-            if (playing) ic_pause(midx, ty, 12, afade(BG1, ca)); else ic_play(midx + 2.0f, ty, 14, afade(BG1, ca));
-            ic_prev(prevR.x + 20, prevR.y + 20, 12, afade(CheckCollisionPointRec(mp, prevR) ? TXT : alpha(TXT, 220), ca));
+            bool hPlay = ctl && CheckCollisionPointRec(mp, playR);
+            static float playGrow = 0;
+            playGrow = approach(playGrow, hPlay ? 1.0f : 0.0f, (float)dt);
+            gx_circle(midx, ty, 27 + 1.5f * playGrow, afade(clerp(ACCENT, WHITE, 0.14f * playGrow), ca));
+            if (playing) ic_pause(midx, ty, 11, afade(BG1, ca)); else ic_play(midx + 1.5f, ty, 12.5f, afade(BG1, ca));
+            ic_prev(prevR.x + 20, prevR.y + 20, 11, afade(CheckCollisionPointRec(mp, prevR) ? TXT : alpha(TXT, 200), ca));
             {   // next: dimmed at the end of the queue (unless repeat-all / shuffle wraps), with a hover hint
                 bool canNext = playlist_has_next(&PL);
                 bool nh = CheckCollisionPointRec(mp, nextR);
-                ic_next(nextR.x + 20, nextR.y + 20, 12, afade(!canNext ? alpha(TXT, 70) : nh ? TXT : alpha(TXT, 220), ca));
+                ic_next(nextR.x + 20, nextR.y + 20, 11, afade(!canNext ? alpha(TXT, 70) : nh ? TXT : alpha(TXT, 200), ca));
                 static double nextHoverT = -1;
                 if (nh && !canNext) { if (nextHoverT < 0) nextHoverT = now; } else nextHoverT = -1;
                 if (nextHoverT >= 0 && now - nextHoverT > 0.35) {
                     const char *tip = playlist_count(&PL) > 1 ? "Last in playlist  ·  R for repeat all" : "Nothing queued next";
-                    Vector2 tw = MeasureTextEx(fSmall, tip, 16, 0.2f);
-                    Rectangle tr2 = { nextR.x + 20 - tw.x / 2 - 10, nextR.y - tw.y - 18, tw.x + 20, tw.y + 10 };
-                    if (tr2.x + tr2.width > W - 8) tr2.x = W - 8 - tr2.width;
-                    DrawRectangleRounded(tr2, 0.45f, 8, afade(alpha(BG1, 240), ca));
-                    DrawTextEx(fSmall, tip, (Vector2){ tr2.x + 10, tr2.y + 5 }, 16, 0.2f, afade(TXT, ca));
+                    Vector2 tw = gx_measure(fSmall, tip, 16, 0.2f);
+                    Rectangle tr2 = { nextR.x + 20 - tw.x / 2 - 12, nextR.y - 40, tw.x + 24, 28 };
+                    tr2.x = clampf(tr2.x, 8, W - 8 - tr2.width);
+                    gx_rrect(tr2, 8, afade(alpha(BG1, 240), ca));
+                    text_center(fSmall, tip, tr2, 16, 0.2f, afade(TXT, ca));
                 }
             }
             // volume
             float vfrac = clampf((g_muted ? 0 : g_volume) / 2.0f, 0, 1);   // slider spans 0..200%
-            if (g_muted) ic_speaker_mute(muteR.x + 16, muteR.y + 16, 11, afade(MUT, ca)); else ic_audio(muteR.x + 16, muteR.y + 16, 11, afade(CheckCollisionPointRec(mp, muteR) ? TXT : MUT, ca));
-            DrawRectangleRounded(volR, 1, 6, afade(TRK, ca));
-            DrawRectangleRec((Rectangle){ volR.x + volR.width * 0.5f - 1, volR.y - 3, 2, 13 }, afade(alpha(MUT, 130), ca));   // 100% notch
-            DrawRectangleRounded((Rectangle){ volR.x, volR.y, volR.width * fminf(vfrac, 0.5f), volR.height }, 1, 6, afade((Color){ 190, 178, 150, 255 }, ca));
-            if (vfrac > 0.5f)   // boosted range past 100% runs hot
-                DrawRectangleRounded((Rectangle){ volR.x + volR.width * 0.5f, volR.y, volR.width * (vfrac - 0.5f), volR.height }, 1, 6, afade((Color){ 226, 138, 88, 255 }, ca));
-            scircle(volR.x + volR.width * vfrac, volR.y + 3.5f, 7, afade(TXT, ca));
-            // right buttons
-            ic_cc(ccR.x + 18, ccR.y + 18, 13, afade((g_subs_on && g_sub_source != SUB_NONE) ? ACCENT : (CheckCollisionPointRec(mp, ccR) ? TXT : MUT), ca));
-            ic_notes(audR.x + 18, audR.y + 18, 12, afade(g_panel == PANEL_AUDIO ? ACCENT : (CheckCollisionPointRec(mp, audR) ? TXT : MUT), ca));
-            ic_adjust(adjR.x + 18, adjR.y + 18, 12, afade(g_panel == PANEL_ADJUST ? ACCENT : (CheckCollisionPointRec(mp, adjR) ? TXT : MUT), ca));
-            ic_list(plR.x + 18, plR.y + 18, 12, afade(g_panel == PANEL_PLAYLIST ? ACCENT : (CheckCollisionPointRec(mp, plR) ? TXT : MUT), ca));
-            ic_gear(setR.x + 18, setR.y + 18, 12, afade(g_panel == PANEL_SETTINGS ? ACCENT : (CheckCollisionPointRec(mp, setR) ? TXT : MUT), ca));
-            ic_full(fullR.x + 18, fullR.y + 18, 11, afade(CheckCollisionPointRec(mp, fullR) ? TXT : MUT, ca));
+            bool hMute = ctl && CheckCollisionPointRec(mp, muteR);
+            if (g_muted) ic_speaker_mute(muteR.x + 16, muteR.y + 16, 11, afade(hMute ? TXT : MUT, ca));
+            else         ic_audio(muteR.x + 16, muteR.y + 16, 11, afade(hMute ? TXT : MUT, ca));
+            if (hasVol) {
+                float half = volR.width * 0.5f;
+                gx_rrect(volR, 3.5f, afade(TRK, ca));
+                gx_rrect((Rectangle){ volR.x, volR.y, volR.width * fminf(vfrac, 0.5f), volR.height }, 3.5f, afade(clerp(MUT, TXT, 0.45f), ca));
+                if (vfrac > 0.5f) {   // boosted range past 100% runs hot (square where it meets the normal range)
+                    float bw2 = volR.width * (vfrac - 0.5f);
+                    gx_rect((Rectangle){ volR.x + half, volR.y, fminf(bw2, 3.5f), volR.height }, afade((Color){ 226, 138, 88, 255 }, ca));
+                    gx_rrect((Rectangle){ volR.x + half, volR.y, bw2, volR.height }, 3.5f, afade((Color){ 226, 138, 88, 255 }, ca));
+                }
+                gx_rect((Rectangle){ volR.x + half - 1, volR.y - 3, 2, 13 }, afade(alpha(MUT, 150), ca));   // 100% notch
+                gx_circle(volR.x + volR.width * vfrac, volR.y + 3.5f, vol_drag ? 8 : 7, afade(TXT, ca));
+            }
+            // right buttons: plate when hovered or when their panel is open
+            struct { Rectangle r; bool on; } rb[6] = {
+                { ccR, g_panel == PANEL_SUBS }, { audR, g_panel == PANEL_AUDIO }, { adjR, g_panel == PANEL_ADJUST },
+                { plR, g_panel == PANEL_PLAYLIST }, { setR, g_panel == PANEL_SETTINGS }, { fullR, false } };
+            bool rh[6];
+            for (int i = 0; i < 6; i++) {
+                rh[i] = ctl && CheckCollisionPointRec(mp, rb[i].r);
+                if (rb[i].on)    plate(rb[i].r, 1, afade(alpha(ACCENT, 34), ca));
+                else if (rh[i])  plate(rb[i].r, 1, afade(alpha(WHITE, 20), ca));
+            }
+            bool subsOn = g_subs_on && g_sub_source != SUB_NONE;
+            ic_cc(ccR.x + 18, ccR.y + 18, 12, afade((subsOn || rb[0].on) ? ACCENT : (rh[0] ? TXT : MUT), ca));
+            ic_notes(audR.x + 18, audR.y + 18, 12, afade(rb[1].on ? ACCENT : (rh[1] ? TXT : MUT), ca));
+            ic_adjust(adjR.x + 18, adjR.y + 18, 12, afade(rb[2].on ? ACCENT : (rh[2] ? TXT : MUT), ca));
+            ic_list(plR.x + 18, plR.y + 18, 12, afade(rb[3].on ? ACCENT : (rh[3] ? TXT : MUT), ca));
+            ic_gear(setR.x + 18, setR.y + 18, 11, afade(rb[4].on ? ACCENT : (rh[4] ? TXT : MUT), ca));
+            ic_full(fullR.x + 18, fullR.y + 18, 9.5f, afade(rh[5] ? TXT : MUT, ca));
         }
 
         // ---- panel ----
         if (g_panel != PANEL_NONE) {
-            DrawRectangleRounded(panelR, 0.04f, 12, alpha(BG0, 244));
-            DrawRectangleRoundedLines(panelR, 0.04f, 12, alpha(WHITE, 18));
+            gx_shadow(panelR, 12, 22, 0, 6, alpha(BLACK, 110));
+            gx_rrect_box(panelR, 12, alpha(BG0, 248), 1, alpha(WHITE, 22));
             float px = panelR.x + 18, py = panelR.y + 16, iw = panelR.width - 36;
             const char *titles[] = { "", "PLAYLIST", "AUDIO TRACKS", "SUBTITLES", "ADJUSTMENTS", "SETTINGS" };
-            DrawTextEx(fSmall, titles[g_panel], (Vector2){ px, py }, 17, 3.0f, ACCENT);
+            gx_text(fSmall, titles[g_panel], (Vector2){ px, py }, 17, 3.0f, ACCENT);
             py += 42;
             float rowH = 48;
 
             if (g_panel == PANEL_PLAYLIST) {
                 int n = playlist_count(&PL), cur = playlist_index(&PL);
-                if (n == 0) DrawTextEx(fSmall, "Queue is empty — drop files in", (Vector2){ px, py + 8 }, 20, 0.2f, MUT);
+                if (n == 0) gx_text(fSmall, "Queue is empty — drop files in", (Vector2){ px, py + 8 }, 20, 0.2f, MUT);
                 float listTop = py;
                 int maxRows = (int)((panelR.y + panelR.height - 12 - listTop) / rowH);
                 if (maxRows < 1) maxRows = 1;
                 int maxScroll = n - maxRows; if (maxScroll < 0) maxScroll = 0;
                 if (g_pl_scroll > maxScroll) g_pl_scroll = maxScroll;
                 if (g_pl_scroll < 0) g_pl_scroll = 0;
+                // the number column is as wide as the largest index on screen needs
+                char widest[16]; snprintf(widest, sizeof widest, "%d", g_pl_scroll + maxRows < n ? g_pl_scroll + maxRows : n);
+                float numW = fmaxf(34, gx_measure(fSmall, widest, 18, 0.5f).x + 16);
                 for (int r = 0; r < maxRows; r++) {
                     int i = g_pl_scroll + r;
                     if (i >= n) break;
@@ -1703,23 +1862,24 @@ int main(int argc, char **argv) {
                     Rectangle row = { px - 6, ry, iw + 12, rowH - 4 };
                     bool hov = CheckCollisionPointRec(mp, row);
                     bool isDrag = (i == g_q_drag);
-                    if (i == cur)     DrawRectangleRounded(row, 0.4f, 6, alpha(ACCENT, 34));
-                    else if (isDrag)  DrawRectangleRounded(row, 0.4f, 6, alpha(WHITE, 28));
-                    else if (hov)     DrawRectangleRounded(row, 0.4f, 6, alpha(WHITE, 12));
+                    if (i == cur)     rr(row, 0.4f, alpha(ACCENT, 34));
+                    else if (isDrag)  rr(row, 0.4f, alpha(WHITE, 28));
+                    else if (hov)     rr(row, 0.4f, alpha(WHITE, 12));
                     char num[16]; snprintf(num, sizeof num, "%d", i + 1);
-                    DrawTextEx(fSmall, num, (Vector2){ px, ry + 14 }, 18, 0.5f, i == cur ? ACCENT : alpha(MUT, 150));
+                    gx_text(fSmall, num, (Vector2){ px, ry + 14 }, 18, 0.5f, i == cur ? ACCENT : alpha(MUT, 150));
                     const char *bn = GetFileName(PL.paths[i]);
-                    draw_fit(fSmall, bn, (Vector2){ px + 34, ry + 13 }, 20, 0.2f, i == cur ? TXT : alpha(TXT, 205), iw - 76);
+                    // the name keeps clear of the grip and the remove button while they show
+                    draw_fit(fSmall, bn, (Vector2){ px + numW, ry + 13 }, 20, 0.2f, i == cur ? TXT : alpha(TXT, 205),
+                             iw - numW - ((hov || isDrag) ? 58 : 6));
                     // grip dots + remove × on hover
                     Rectangle xR = { px + iw - 26, ry + (rowH - 4) / 2 - 12, 24, 24 };
                     if (hov || isDrag) {
                         for (int a = 0; a < 2; a++) for (int b = 0; b < 3; b++)
-                            DrawCircleV((Vector2){ px + iw - 44 + a * 5, ry + (rowH - 4) / 2 - 6 + b * 6 }, 1.5f, alpha(MUT, 150));
+                            gx_circle(px + iw - 44 + a * 5, ry + (rowH - 4) / 2 - 6 + b * 6, 1.5f, alpha(MUT, 150));
                         bool xh = CheckCollisionPointRec(mp, xR);
                         Color xc = xh ? (Color){ 235, 110, 90, 255 } : alpha(TXT, 200);
-                        Vector2 xc0 = { xR.x + 12, xR.y + 12 };
-                        DrawLineEx((Vector2){ xc0.x - 6, xc0.y - 6 }, (Vector2){ xc0.x + 6, xc0.y + 6 }, 2.0f, xc);
-                        DrawLineEx((Vector2){ xc0.x + 6, xc0.y - 6 }, (Vector2){ xc0.x - 6, xc0.y + 6 }, 2.0f, xc);
+                        if (xh) gx_rrect(xR, 7, alpha(WHITE, 18));
+                        ic_cross(xR.x + 12, xR.y + 12, 5, 1.8f, xc);
                     }
                     if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                         if (CheckCollisionPointRec(mp, xR)) {
@@ -1739,7 +1899,7 @@ int main(int argc, char **argv) {
                     g_q_target = t;
                     if (t >= g_pl_scroll && t < g_pl_scroll + maxRows) {
                         float ly = listTop + (t - g_pl_scroll) * rowH;
-                        DrawRectangleRounded((Rectangle){ px - 6, ly - 2, iw + 12, 3 }, 1, 4, ACCENT);
+                        rr((Rectangle){ px - 6, ly - 2, iw + 12, 3 }, 1, ACCENT);
                     }
                 }
                 if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
@@ -1750,7 +1910,7 @@ int main(int argc, char **argv) {
                 // scrollbar
                 if (n > maxRows) {
                     float th = maxRows * rowH;
-                    DrawRectangleRounded((Rectangle){ panelR.x + panelR.width - 5, listTop + th * g_pl_scroll / n, 3, th * maxRows / n }, 1, 4, alpha(ACCENT, 130));
+                    gx_rrect((Rectangle){ panelR.x + panelR.width - 6, listTop + th * g_pl_scroll / n, 3, fmaxf(th * maxRows / n, 24) }, 1.5f, alpha(ACCENT, 140));
                 }
             } else if (g_panel == PANEL_AUDIO || g_panel == PANEL_SUBS) {
                 int kind = (g_panel == PANEL_AUDIO) ? TRACK_AUDIO : TRACK_SUBTITLE;
@@ -1762,14 +1922,14 @@ int main(int argc, char **argv) {
                     bool offsel = (!g_subs_on || g_sub_source == SUB_NONE);
                     Rectangle row = { px - 6, py, iw + 12, rowH - 4 };
                     bool hov = pv.inview && CheckCollisionPointRec(mp, row);
-                    if (offsel) DrawRectangleRounded(row, 0.4f, 6, alpha(ACCENT, 34)); else if (hov) DrawRectangleRounded(row, 0.4f, 6, alpha(WHITE, 12));
-                    DrawTextEx(fSmall, "Disable subtitles", (Vector2){ px, py + 13 }, 20, 0.2f, offsel ? ACCENT : TXT);
+                    if (offsel) rr(row, 0.4f, alpha(ACCENT, 34)); else if (hov) rr(row, 0.4f, alpha(WHITE, 12));
+                    gx_text(fSmall, "Disable subtitles", (Vector2){ px, py + 13 }, 20, 0.2f, offsel ? ACCENT : TXT);
                     if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { g_subs_on = false; g_sub_source = SUB_NONE; subs_clear(SUB); player_set_sub_track(P, -1); consumed = true; }
                     py += rowH;
                     Rectangle row2 = { px - 6, py, iw + 12, rowH - 4 };
                     bool hov2 = pv.inview && CheckCollisionPointRec(mp, row2);
-                    if (hov2) DrawRectangleRounded(row2, 0.4f, 6, alpha(WHITE, 12));
-                    DrawTextEx(fSmall, "Load subtitle file…", (Vector2){ px, py + 13 }, 20, 0.2f, TXT);
+                    if (hov2) rr(row2, 0.4f, alpha(WHITE, 12));
+                    gx_text(fSmall, "Load subtitle file…", (Vector2){ px, py + 13 }, 20, 0.2f, TXT);
                     if (hov2 && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { char sp[1024]; if (os_open_subtitle_file(sp, sizeof sp)) load_external_subs(sp); consumed = true; }
                     py += rowH;
                     // active external subtitle (if any)
@@ -1777,7 +1937,7 @@ int main(int argc, char **argv) {
                         bool xsel = g_subs_on;
                         Rectangle row3 = { px - 6, py, iw + 12, rowH - 4 };
                         bool hov3 = pv.inview && CheckCollisionPointRec(mp, row3);
-                        if (xsel) DrawRectangleRounded(row3, 0.4f, 6, alpha(ACCENT, 34)); else if (hov3) DrawRectangleRounded(row3, 0.4f, 6, alpha(WHITE, 12));
+                        if (xsel) rr(row3, 0.4f, alpha(ACCENT, 34)); else if (hov3) rr(row3, 0.4f, alpha(WHITE, 12));
                         char lab[300]; snprintf(lab, sizeof lab, "External:  %s", g_ext_sub_name);
                         draw_fit(fSmall, lab, (Vector2){ px, py + 13 }, 20, 0.2f, xsel ? ACCENT : alpha(TXT, 220), iw);
                         if (hov3 && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { g_subs_on = true; consumed = true; }
@@ -1789,7 +1949,7 @@ int main(int argc, char **argv) {
                         int dstep = stepper_row("Delay", dv, "-", "+", panelR, px, py + 4, mp, pv.inview);
                         if (dstep) { set_sub_delay(g_sub_delay_ms + dstep * 50); consumed = true; }
                         py += 38;
-                        DrawTextEx(fSmall, "Keys  ,  and  .   ·   /  resets", (Vector2){ px, py }, 15, 0.2f, alpha(MUT, 170));
+                        gx_text(fSmall, "Keys  ,  and  .   ·   /  resets", (Vector2){ px, py }, 15, 0.2f, alpha(MUT, 170));
                         py += 24;
                     }
                     py += 6;
@@ -1804,7 +1964,7 @@ int main(int argc, char **argv) {
                     Rectangle row = { px - 6, py, iw + 12, rowH - 4 };
                     bool hov = pv.inview && CheckCollisionPointRec(mp, row);
                     bool sel = (tr->stream_index == cur) && (kind == TRACK_AUDIO || (g_subs_on && g_sub_source == SUB_EMBEDDED));
-                    if (sel) DrawRectangleRounded(row, 0.4f, 6, alpha(ACCENT, 34)); else if (hov) DrawRectangleRounded(row, 0.4f, 6, alpha(WHITE, 12));
+                    if (sel) rr(row, 0.4f, alpha(ACCENT, 34)); else if (hov) rr(row, 0.4f, alpha(WHITE, 12));
                     draw_fit(fSmall, tr->title, (Vector2){ px, py + 13 }, 20, 0.2f, sel ? ACCENT : alpha(TXT, 220), iw);
                     if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                         if (kind == TRACK_AUDIO) { player_set_audio_track(P, tr->stream_index); }
@@ -1813,7 +1973,7 @@ int main(int argc, char **argv) {
                     }
                     py += rowH;
                 }
-                if (!any) { DrawTextEx(fSmall, kind == TRACK_AUDIO ? "No audio tracks" : "No embedded subtitles", (Vector2){ px, py + 8 }, 20, 0.2f, MUT); py += 34; }
+                if (!any) { gx_text(fSmall, kind == TRACK_AUDIO ? "No audio tracks" : "No embedded subtitles", (Vector2){ px, py + 8 }, 20, 0.2f, MUT); py += 34; }
                 trk_content_h = (py + g_pnl_scroll) - pv.top;
                 panel_scroll_end(pv, panelR, g_pnl_scroll, trk_content_h);
             } else if (g_panel == PANEL_ADJUST) {
@@ -1830,24 +1990,24 @@ int main(int argc, char **argv) {
                 py = pv.top + 6 - g_pnl_scroll;
                 for (int i = 0; i < 5; i++) {
                     float yy = py + i * 60;
-                    DrawTextEx(fSmall, sl[i].name, (Vector2){ px, yy }, 19, 0.3f, TXT);
+                    gx_text(fSmall, sl[i].name, (Vector2){ px, yy }, 19, 0.3f, TXT);
                     char val[16]; snprintf(val, sizeof val, "%.2f", *sl[i].v);
-                    Vector2 mw = MeasureTextEx(fSmall, val, 19, 0.3f);
-                    DrawTextEx(fSmall, val, (Vector2){ panelR.x + panelR.width - 18 - mw.x, yy }, 19, 0.3f, MUT);
+                    Vector2 mw = gx_measure(fSmall, val, 19, 0.3f);
+                    gx_text(fSmall, val, (Vector2){ panelR.x + panelR.width - 18 - mw.x, yy }, 19, 0.3f, MUT);
                     Rectangle tr = { px, yy + 28, iw, 6 };
-                    DrawRectangleRounded(tr, 1, 6, TRK);
+                    rr(tr, 1, TRK);
                     float frac = (*sl[i].v - sl[i].lo) / (sl[i].hi - sl[i].lo);
-                    DrawRectangleRounded((Rectangle){ tr.x, tr.y, tr.width * frac, tr.height }, 1, 6, ACCENT);
+                    rr((Rectangle){ tr.x, tr.y, tr.width * frac, tr.height }, 1, ACCENT);
                     float hx = tr.x + tr.width * frac;
-                    scircle(hx, tr.y + 3, 8, TXT);
+                    gx_circle(hx, tr.y + 3, 8, TXT);
                     Rectangle hit = { tr.x - 4, tr.y - 11, tr.width + 8, 28 };
-                    if (pv.inview && CheckCollisionPointRec(mp, hit) && IsMouseButtonDown(MOUSE_BUTTON_LEFT)) { *sl[i].v = sl[i].lo + clampf((mp.x - tr.x) / tr.width, 0, 1) * (sl[i].hi - sl[i].lo); consumed = true; }
+                    if (slider_drag(10 + i, hit, mp, pv.inview)) { *sl[i].v = sl[i].lo + clampf((mp.x - tr.x) / tr.width, 0, 1) * (sl[i].hi - sl[i].lo); consumed = true; }
                 }
                 float ry = py + 5 * 60 + 8;
                 Rectangle resetR = { px, ry, 104, 34 };
                 bool rh = pv.inview && CheckCollisionPointRec(mp, resetR);
-                DrawRectangleRoundedLines(resetR, 0.4f, 8, rh ? ACCENT : alpha(MUT, 150));
-                DrawTextEx(fSmall, "Reset", (Vector2){ resetR.x + 28, resetR.y + 8 }, 18, 0.3f, rh ? ACCENT : MUT);
+                gx_rrect_box(resetR, 8, rh ? alpha(ACCENT, 26) : BLANK, 1, rh ? ACCENT : alpha(MUT, 150));
+                text_center(fSmall, "Reset", resetR, 17, 0.3f, rh ? ACCENT : MUT);
                 if (rh && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { CFG.brightness = 0; CFG.contrast = 1; CFG.saturation = 1; CFG.hue = 0; CFG.gamma = 1; consumed = true; }
                 adj_content_h = (ry + 34 + g_pnl_scroll) - pv.top;
                 panel_scroll_end(pv, panelR, g_pnl_scroll, adj_content_h);
@@ -1864,7 +2024,7 @@ int main(int argc, char **argv) {
                 float maxScroll = set_content_h - viewH; if (maxScroll < 0) maxScroll = 0;
                 if (g_set_scroll > maxScroll) g_set_scroll = maxScroll;
                 if (g_set_scroll < 0) g_set_scroll = 0;
-                BeginScissorMode((int)(panelR.x * SS), (int)(viewTop * SS), (int)(panelR.width * SS), (int)(viewH * SS));
+                gx_scissor(viewR);
                 float yy = viewTop + 6 - g_set_scroll;
 
                 // toggles
@@ -1875,11 +2035,10 @@ int main(int argc, char **argv) {
                 for (int i = 0; i < 7; i++) {
                     Rectangle row = { px - 6, yy - 6, iw + 12, 46 };
                     bool hov = inview && CheckCollisionPointRec(mp, row);
-                    if (hov) DrawRectangleRounded(row, 0.3f, 6, alpha(WHITE, 10));
-                    DrawTextEx(fSmall, labels[i], (Vector2){ px, yy + 6 }, 20, 0.3f, TXT);
+                    if (hov) rr(row, 0.3f, alpha(WHITE, 10));
+                    gx_text(fSmall, labels[i], (Vector2){ px, yy + 6 }, 20, 0.3f, TXT);
                     float tx = panelR.x + panelR.width - 76;
-                    DrawRectangleRounded((Rectangle){ tx, yy, 54, 28 }, 1, 8, st[i] ? ACCENT : TRK);
-                    scircle(st[i] ? tx + 39 : tx + 15, yy + 14, 11, st[i] ? BG1 : alpha(TXT, 210));
+                    draw_toggle(tx, yy, st[i]);
                     if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                         if (i == 0) { g_aot = !g_aot; if (g_aot) SetWindowState(FLAG_WINDOW_TOPMOST); else ClearWindowState(FLAG_WINDOW_TOPMOST); }
                         else if (i == 1) g_letterbox_black = !g_letterbox_black;
@@ -1895,7 +2054,7 @@ int main(int argc, char **argv) {
                 }
 
                 // repeat — segmented Off / One / All
-                DrawTextEx(fSmall, "Repeat", (Vector2){ px, yy + 6 }, 20, 0.3f, TXT);
+                gx_text(fSmall, "Repeat", (Vector2){ px, yy + 6 }, 20, 0.3f, TXT);
                 {
                     const char *rm[3] = { "Off", "One", "All" };
                     float segW = 46, segH = 28;
@@ -1904,16 +2063,17 @@ int main(int argc, char **argv) {
                         Rectangle seg = { tx + k * (segW + 4), yy, segW, segH };
                         bool selSeg = (g_repeat == k);
                         bool hs = inview && CheckCollisionPointRec(mp, seg);
-                        DrawRectangleRounded(seg, 0.5f, 8, selSeg ? alpha(ACCENT, 70) : (hs ? alpha(WHITE, 18) : TRK));
-                        Vector2 mw = MeasureTextEx(fSmall, rm[k], 16, 0.3f);
-                        DrawTextEx(fSmall, rm[k], (Vector2){ seg.x + (segW - mw.x) / 2, seg.y + 5 }, 16, 0.3f, selSeg ? ACCENT : MUT);
+                        gx_rrect(seg, 7, TRK);
+                        if (selSeg)   gx_rrect_box(seg, 7, alpha(ACCENT, 60), 1, alpha(ACCENT, 200));
+                        else if (hs)  gx_rrect(seg, 7, alpha(WHITE, 16));
+                        text_center(fSmall, rm[k], seg, 16, 0.3f, selSeg ? TXT : MUT);
                         if (hs && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { g_repeat = k; playlist_set_loop(&PL, g_repeat == 2); consumed = true; }
                     }
                     yy += 50;
                 }
 
                 // theme swatches
-                DrawTextEx(fSmall, "Theme", (Vector2){ px, yy + 6 }, 20, 0.3f, TXT);
+                gx_text(fSmall, "Theme", (Vector2){ px, yy + 6 }, 20, 0.3f, TXT);
                 {
                     float sw = 28, gap = 10;
                     float tx = panelR.x + panelR.width - 22 - (NTHEMES + 1) * (sw + gap) + gap;
@@ -1922,40 +2082,40 @@ int main(int argc, char **argv) {
                         bool hs = inview && CheckCollisionPointRec(mp, cell);
                         Vector2 cc = { cell.x + sw / 2, cell.y + sw / 2 };
                         if (k < NTHEMES) {
-                            DrawRectangleRounded(cell, 0.5f, 8, THEMES[k].bg0);
-                            DrawCircleV(cc, 8, THEMES[k].accent);
+                            gx_rrect(cell, 7, THEMES[k].bg0);
+                            gx_circle(cc.x, cc.y, 8, THEMES[k].accent);
                         } else {   // Adaptive: two-tone dot — palette follows the video
-                            DrawRectangleRounded(cell, 0.5f, 8, (Color){ 13, 13, 14, 255 });
-                            DrawCircleSector(cc, 8, 90, 270, 16, (Color){ 201, 130, 74, 255 });
-                            DrawCircleSector(cc, 8, 270, 450, 16, (Color){ 92, 148, 210, 255 });
+                            gx_rrect(cell, 7, (Color){ 36, 38, 44, 255 });
+                            gx_arc(cc.x, cc.y, 0, 8, 90, 270, (Color){ 201, 130, 74, 255 });
+                            gx_arc(cc.x, cc.y, 0, 8, 270, 450, (Color){ 92, 148, 210, 255 });
                         }
-                        if (k == g_theme)  DrawRectangleRoundedLines(cell, 0.5f, 8, TXT);
-                        else if (hs)       DrawRectangleRoundedLines(cell, 0.5f, 8, alpha(TXT, 110));
-                        else               DrawRectangleRoundedLines(cell, 0.5f, 8, alpha(WHITE, 24));
+                        if (k == g_theme)  gx_rrect_line(cell, 7, 2, TXT);
+                        else if (hs)       gx_rrect_line(cell, 7, 1, alpha(TXT, 130));
+                        else               gx_rrect_line(cell, 7, 1, alpha(WHITE, 28));
                         if (hs && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { apply_theme(k); osd("Theme: %s", k < NTHEMES ? THEMES[k].name : "Adaptive"); consumed = true; }
                     }
                     yy += 56;
                 }
 
-                DrawLineEx((Vector2){ px, yy }, (Vector2){ px + iw, yy }, 1, alpha(WHITE, 16));
+                gx_line((Vector2){ px, yy }, (Vector2){ px + iw, yy }, 1, alpha(WHITE, 16));
                 yy += 16;
 
                 // playback speed — slider (0.25–2.00x, 0.05 steps, snaps to 1.00) + presets
-                DrawTextEx(fSmall, "Playback speed", (Vector2){ px, yy }, 19, 0.3f, TXT);
+                gx_text(fSmall, "Playback speed", (Vector2){ px, yy }, 19, 0.3f, TXT);
                 {
                     char spv[16]; snprintf(spv, sizeof spv, "%.2fx", player_speed(P));
-                    Vector2 vm = MeasureTextEx(fSmall, spv, 19, 0.3f);
-                    DrawTextEx(fSmall, spv, (Vector2){ panelR.x + panelR.width - 18 - vm.x, yy }, 19, 0.3f, ACCENT);
+                    Vector2 vm = gx_measure(fSmall, spv, 19, 0.3f);
+                    gx_text(fSmall, spv, (Vector2){ panelR.x + panelR.width - 18 - vm.x, yy }, 19, 0.3f, ACCENT);
                     const float SLO = 0.25f, SHI = 2.0f;
                     Rectangle str = { px, yy + 30, iw, 6 };
                     float sfrac = clampf(((float)player_speed(P) - SLO) / (SHI - SLO), 0, 1);
-                    DrawRectangleRounded(str, 1, 6, TRK);
+                    rr(str, 1, TRK);
                     float n1 = str.x + str.width * ((1.0f - SLO) / (SHI - SLO));
-                    DrawRectangleRec((Rectangle){ n1 - 1, str.y - 3, 2, 12 }, alpha(MUT, 120));   // 1.00x notch
-                    DrawRectangleRounded((Rectangle){ str.x, str.y, str.width * sfrac, str.height }, 1, 6, ACCENT);
-                    scircle(str.x + str.width * sfrac, str.y + 3, 8, TXT);
+                    gx_rect((Rectangle){ n1 - 1, str.y - 3, 2, 12 }, alpha(MUT, 120));   // 1.00x notch
+                    rr((Rectangle){ str.x, str.y, str.width * sfrac, str.height }, 1, ACCENT);
+                    gx_circle(str.x + str.width * sfrac, str.y + 3, 8, TXT);
                     Rectangle hit = { str.x - 4, str.y - 11, str.width + 8, 28 };
-                    if (inview && CheckCollisionPointRec(mp, hit) && IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+                    if (slider_drag(20, hit, mp, inview)) {
                         float v = SLO + clampf((mp.x - str.x) / str.width, 0, 1) * (SHI - SLO);
                         v = roundf(v * 20.0f) / 20.0f;
                         if (fabsf(v - 1.0f) < 0.03f) v = 1.0f;
@@ -1970,9 +2130,10 @@ int main(int argc, char **argv) {
                         Rectangle chip = { px + k * (chW + 8), yy, chW, 30 };
                         bool selc = fabs(player_speed(P) - pv[k]) < 0.011;
                         bool hc = inview && CheckCollisionPointRec(mp, chip);
-                        DrawRectangleRounded(chip, 0.4f, 8, selc ? alpha(ACCENT, 70) : (hc ? alpha(WHITE, 18) : TRK));
-                        Vector2 cw = MeasureTextEx(fSmall, pn[k], 16, 0.2f);
-                        DrawTextEx(fSmall, pn[k], (Vector2){ chip.x + (chW - cw.x) / 2, chip.y + 6 }, 16, 0.2f, selc ? ACCENT : MUT);
+                        gx_rrect(chip, 7, TRK);
+                        if (selc)     gx_rrect_box(chip, 7, alpha(ACCENT, 60), 1, alpha(ACCENT, 200));
+                        else if (hc)  gx_rrect(chip, 7, alpha(WHITE, 16));
+                        text_center(fSmall, pn[k], chip, 16, 0.2f, selc ? TXT : MUT);
                         if (hc && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { player_set_speed(P, pv[k]); osd("Speed %.2fx", player_speed(P)); consumed = true; }
                     }
                     yy += 48;
@@ -1982,11 +2143,10 @@ int main(int argc, char **argv) {
                 {
                     Rectangle row = { px - 6, yy - 6, iw + 12, 46 };
                     bool hov = inview && CheckCollisionPointRec(mp, row);
-                    if (hov) DrawRectangleRounded(row, 0.3f, 6, alpha(WHITE, 10));
-                    DrawTextEx(fSmall, "Keep pitch (time-stretch)", (Vector2){ px, yy + 6 }, 20, 0.3f, TXT);
+                    if (hov) rr(row, 0.3f, alpha(WHITE, 10));
+                    gx_text(fSmall, "Keep pitch (time-stretch)", (Vector2){ px, yy + 6 }, 20, 0.3f, TXT);
                     float tx = panelR.x + panelR.width - 76;
-                    DrawRectangleRounded((Rectangle){ tx, yy, 54, 28 }, 1, 8, CFG.pitch_correct ? ACCENT : TRK);
-                    scircle(CFG.pitch_correct ? tx + 39 : tx + 15, yy + 14, 11, CFG.pitch_correct ? BG1 : alpha(TXT, 210));
+                    draw_toggle(tx, yy, CFG.pitch_correct);
                     if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                         CFG.pitch_correct = !CFG.pitch_correct;
                         player_set_pitch_correct(P, CFG.pitch_correct);
@@ -1997,19 +2157,18 @@ int main(int argc, char **argv) {
                 }
 
                 // ---- Performance (GPU acceleration) ----
-                DrawLineEx((Vector2){ px, yy }, (Vector2){ px + iw, yy }, 1, alpha(WHITE, 16)); yy += 14;
-                DrawTextEx(fSmall, "PERFORMANCE", (Vector2){ px, yy }, 15, 3.0f, alpha(ACCENT, 200)); yy += 26;
+                gx_line((Vector2){ px, yy }, (Vector2){ px + iw, yy }, 1, alpha(WHITE, 16)); yy += 14;
+                gx_text(fSmall, "PERFORMANCE", (Vector2){ px, yy }, 15, 3.0f, alpha(ACCENT, 200)); yy += 26;
                 {
                     const char *pl[2] = { "Hardware decoding", "GPU color conversion" };
                     bool pvv[2] = { CFG.hw_decode, CFG.gpu_convert };
                     for (int i = 0; i < 2; i++) {
                         Rectangle row = { px - 6, yy - 6, iw + 12, 46 };
                         bool hov = inview && CheckCollisionPointRec(mp, row);
-                        if (hov) DrawRectangleRounded(row, 0.3f, 6, alpha(WHITE, 10));
-                        DrawTextEx(fSmall, pl[i], (Vector2){ px, yy + 6 }, 20, 0.3f, TXT);
+                        if (hov) rr(row, 0.3f, alpha(WHITE, 10));
+                        gx_text(fSmall, pl[i], (Vector2){ px, yy + 6 }, 20, 0.3f, TXT);
                         float tx = panelR.x + panelR.width - 76;
-                        DrawRectangleRounded((Rectangle){ tx, yy, 54, 28 }, 1, 8, pvv[i] ? ACCENT : TRK);
-                        scircle(pvv[i] ? tx + 39 : tx + 15, yy + 14, 11, pvv[i] ? BG1 : alpha(TXT, 210));
+                        draw_toggle(tx, yy, pvv[i]);
                         if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                             if (i == 0) { CFG.hw_decode = !CFG.hw_decode; player_set_hw_decode(P, CFG.hw_decode);
                                           reload_current(); osd("Hardware decoding %s", CFG.hw_decode ? "On" : "Off"); }
@@ -2023,21 +2182,20 @@ int main(int argc, char **argv) {
                     if (open && player_has_video(P))
                         snprintf(stat, sizeof stat, "Active:  %s  ·  %s", player_decode_desc(P), player_convert_desc(P));
                     else snprintf(stat, sizeof stat, "Active:  (no video loaded)");
-                    DrawTextEx(fSmall, stat, (Vector2){ px, yy }, 16, 0.2f, alpha(MUT, 200)); yy += 30;
+                    draw_fit(fSmall, stat, (Vector2){ px, yy }, 16, 0.2f, alpha(MUT, 200), iw); yy += 30;
                 }
 
                 // ---- Hisashi (menus in Hisashi's menubar via hoswl) ----
-                DrawLineEx((Vector2){ px, yy }, (Vector2){ px + iw, yy }, 1, alpha(WHITE, 16)); yy += 14;
-                DrawTextEx(fSmall, "HISASHI", (Vector2){ px, yy }, 15, 3.0f, alpha(ACCENT, 200)); yy += 26;
+                gx_line((Vector2){ px, yy }, (Vector2){ px + iw, yy }, 1, alpha(WHITE, 16)); yy += 14;
+                gx_text(fSmall, "HISASHI", (Vector2){ px, yy }, 15, 3.0f, alpha(ACCENT, 200)); yy += 26;
                 {
                     Rectangle row = { px - 6, yy - 6, iw + 12, 46 };
                     bool hov = inview && CheckCollisionPointRec(mp, row);
-                    if (hov) DrawRectangleRounded(row, 0.3f, 6, alpha(WHITE, 10));
-                    DrawTextEx(fSmall, "Hisashi menubar", (Vector2){ px, yy + 6 }, 20, 0.3f, TXT);
+                    if (hov) rr(row, 0.3f, alpha(WHITE, 10));
+                    gx_text(fSmall, "Hisashi menubar", (Vector2){ px, yy + 6 }, 20, 0.3f, TXT);
                     float tx = panelR.x + panelR.width - 76;
                     bool on = CFG.hisashi_menubar;
-                    DrawRectangleRounded((Rectangle){ tx, yy, 54, 28 }, 1, 8, on ? ACCENT : TRK);
-                    scircle(on ? tx + 39 : tx + 15, yy + 14, 11, on ? BG1 : alpha(TXT, 210));
+                    draw_toggle(tx, yy, on);
                     if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                         CFG.hisashi_menubar = !CFG.hisashi_menubar; menubar_set_enabled(CFG.hisashi_menubar);
                         osd("Hisashi menubar %s", CFG.hisashi_menubar ? "on" : "off");
@@ -2045,13 +2203,13 @@ int main(int argc, char **argv) {
                     }
                     yy += 50;
                     const char *status = !CFG.hisashi_menubar ? "off" : menubar_connected() ? "connected" : "waiting for Hisashi";
-                    char stat[96]; snprintf(stat, sizeof stat, "File / Playback / Audio / Subtitles / Video in the bar  \xc2\xb7  %s", status);
-                    DrawTextEx(fSmall, stat, (Vector2){ px, yy }, 16, 0.2f, alpha(MUT, 200)); yy += 30;
+                    char stat[96]; snprintf(stat, sizeof stat, "Menus in Hisashi's bar  \xc2\xb7  %s", status);
+                    draw_fit(fSmall, stat, (Vector2){ px, yy }, 16, 0.2f, alpha(MUT, 200), iw); yy += 30;
                 }
 
                 // ---- Subtitles (font styling for plain-text subs) ----
-                DrawLineEx((Vector2){ px, yy }, (Vector2){ px + iw, yy }, 1, alpha(WHITE, 16)); yy += 14;
-                DrawTextEx(fSmall, "SUBTITLES", (Vector2){ px, yy }, 15, 3.0f, alpha(ACCENT, 200)); yy += 26;
+                gx_line((Vector2){ px, yy }, (Vector2){ px + iw, yy }, 1, alpha(WHITE, 16)); yy += 14;
+                gx_text(fSmall, "SUBTITLES", (Vector2){ px, yy }, 15, 3.0f, alpha(ACCENT, 200)); yy += 26;
                 {
                     // delay — the control most often reached for, so it leads the
                     // section. Remembered per file, so a badly synced release stays
@@ -2060,19 +2218,17 @@ int main(int argc, char **argv) {
                     int dstep = stepper_row("Delay", dv, "-", "+", panelR, px, yy, mp, inview);
                     if (dstep) { set_sub_delay(g_sub_delay_ms + dstep * 50); consumed = true; }
                     yy += 34;
-                    DrawTextEx(fSmall, "Keys  ,  and  .   ·   Shift for 500 ms   ·   /  resets",
-                               (Vector2){ px, yy }, 15, 0.2f, alpha(MUT, 170));
+                    gx_text(fSmall, "Keys  ,  and  .   ·   Shift for 500 ms   ·   /  resets", (Vector2){ px, yy }, 15, 0.2f, alpha(MUT, 170));
                     yy += 28;
 
                     // sidecar auto-load — movie.mkv picks up movie.srt / movie.en.srt
                     {
                         Rectangle row = { px - 6, yy - 6, iw + 12, 46 };
                         bool hov = inview && CheckCollisionPointRec(mp, row);
-                        if (hov) DrawRectangleRounded(row, 0.3f, 6, alpha(WHITE, 10));
-                        DrawTextEx(fSmall, "Auto-load subtitle file", (Vector2){ px, yy + 6 }, 20, 0.3f, TXT);
+                        if (hov) rr(row, 0.3f, alpha(WHITE, 10));
+                        gx_text(fSmall, "Auto-load subtitle file", (Vector2){ px, yy + 6 }, 20, 0.3f, TXT);
                         float tx = panelR.x + panelR.width - 76;
-                        DrawRectangleRounded((Rectangle){ tx, yy, 54, 28 }, 1, 8, CFG.sub_auto ? ACCENT : TRK);
-                        scircle(CFG.sub_auto ? tx + 39 : tx + 15, yy + 14, 11, CFG.sub_auto ? BG1 : alpha(TXT, 210));
+                        draw_toggle(tx, yy, CFG.sub_auto);
                         if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                             CFG.sub_auto = !CFG.sub_auto;
                             osd("Auto-load subtitle file %s", CFG.sub_auto ? "on" : "off");
@@ -2107,38 +2263,29 @@ int main(int argc, char **argv) {
                                                    "Calibri", "Georgia", "Times New Roman", "Consolas", "Comic Sans MS" };
 #endif
                     const int NF = (int)(sizeof(FONTS) / sizeof(FONTS[0]));
-                    DrawTextEx(fSmall, "Font", (Vector2){ px, yy + 4 }, 20, 0.3f, TXT);
                     int ci = 0; for (int k = 0; k < NF; k++) if (!strcmp(FONTS[k], CFG.sub_font)) { ci = k; break; }
-                    float bw = 168, bx = panelR.x + panelR.width - 22 - bw;
-                    Rectangle lb = { bx, yy, 26, 28 }, rb = { bx + bw - 26, yy, 26, 28 };
-                    bool hl = inview && CheckCollisionPointRec(mp, lb), hr = inview && CheckCollisionPointRec(mp, rb);
-                    DrawRectangleRounded(lb, 0.4f, 6, hl ? alpha(WHITE, 24) : TRK);
-                    DrawRectangleRounded(rb, 0.4f, 6, hr ? alpha(WHITE, 24) : TRK);
-                    DrawTextEx(fSmall, "<", (Vector2){ lb.x + 9, yy + 4 }, 20, 0, TXT);
-                    DrawTextEx(fSmall, ">", (Vector2){ rb.x + 9, yy + 4 }, 20, 0, TXT);
-                    Vector2 nm = MeasureTextEx(fSmall, FONTS[ci], 16, 0.2f);
-                    DrawTextEx(fSmall, FONTS[ci], (Vector2){ bx + 26 + (bw - 52 - nm.x) / 2, yy + 6 }, 16, 0.2f, ACCENT);
-                    if ((hl || hr) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
-                        ci = (ci + (hr ? 1 : NF - 1)) % NF;
+                    int fstep = stepper_row("Font", FONTS[ci], "<", ">", panelR, px, yy, mp, inview);
+                    if (fstep) {
+                        ci = (ci + fstep + NF) % NF;
                         snprintf(CFG.sub_font, sizeof CFG.sub_font, "%s", FONTS[ci]);
                         apply_sub_style(); consumed = true;
                     }
                     yy += 44;
 
                     // size scale slider
-                    DrawTextEx(fSmall, "Size", (Vector2){ px, yy }, 19, 0.3f, TXT);
+                    gx_text(fSmall, "Size", (Vector2){ px, yy }, 19, 0.3f, TXT);
                     char sv[12]; snprintf(sv, sizeof sv, "%.2fx", CFG.sub_font_scale);
-                    Vector2 svm = MeasureTextEx(fSmall, sv, 19, 0.3f);
-                    DrawTextEx(fSmall, sv, (Vector2){ panelR.x + panelR.width - 18 - svm.x, yy }, 19, 0.3f, ACCENT);
+                    Vector2 svm = gx_measure(fSmall, sv, 19, 0.3f);
+                    gx_text(fSmall, sv, (Vector2){ panelR.x + panelR.width - 18 - svm.x, yy }, 19, 0.3f, ACCENT);
                     {
                         const float LO = 0.25f, HI = 2.5f;
                         Rectangle str = { px, yy + 30, iw, 6 };
                         float fr = clampf((CFG.sub_font_scale - LO) / (HI - LO), 0, 1);
-                        DrawRectangleRounded(str, 1, 6, TRK);
-                        DrawRectangleRounded((Rectangle){ str.x, str.y, str.width * fr, str.height }, 1, 6, ACCENT);
-                        scircle(str.x + str.width * fr, str.y + 3, 8, TXT);
+                        rr(str, 1, TRK);
+                        rr((Rectangle){ str.x, str.y, str.width * fr, str.height }, 1, ACCENT);
+                        gx_circle(str.x + str.width * fr, str.y + 3, 8, TXT);
                         Rectangle hit = { str.x - 4, str.y - 11, str.width + 8, 28 };
-                        if (inview && CheckCollisionPointRec(mp, hit) && IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+                        if (slider_drag(21, hit, mp, inview)) {
                             float nv = LO + clampf((mp.x - str.x) / str.width, 0, 1) * (HI - LO);
                             nv = roundf(nv * 20.0f) / 20.0f; if (fabsf(nv - 1.0f) < 0.03f) nv = 1.0f;
                             CFG.sub_font_scale = nv; apply_sub_style(); consumed = true;
@@ -2150,17 +2297,16 @@ int main(int argc, char **argv) {
                     static const unsigned PAL[7] = { 0xFFFFFF, 0xFFEB3B, 0x00E5FF, 0x76FF03, 0xFF5252, 0xFF9800, 0x000000 };
                     for (int rowk = 0; rowk < 2; rowk++) {
                         unsigned cur = rowk ? CFG.sub_outline_color : CFG.sub_color;
-                        DrawTextEx(fSmall, rowk ? "Outline color" : "Text color", (Vector2){ px, yy + 6 }, 20, 0.3f, TXT);
+                        gx_text(fSmall, rowk ? "Outline color" : "Text color", (Vector2){ px, yy + 6 }, 20, 0.3f, TXT);
                         float sw = 24, gap = 8; int NP = 7;
                         float tx = panelR.x + panelR.width - 22 - NP * (sw + gap) + gap;
                         for (int k = 0; k < NP; k++) {
                             Rectangle cell = { tx + k * (sw + gap), yy, sw, sw };
                             bool hs = inview && CheckCollisionPointRec(mp, cell);
                             Color cc = { (unsigned char)(PAL[k] >> 16), (unsigned char)(PAL[k] >> 8), (unsigned char)PAL[k], 255 };
-                            DrawRectangleRounded(cell, 0.4f, 6, cc);
-                            if (cur == PAL[k])  DrawRectangleRoundedLines(cell, 0.4f, 6, ACCENT);
-                            else if (hs)        DrawRectangleRoundedLines(cell, 0.4f, 6, alpha(TXT, 140));
-                            else                DrawRectangleRoundedLines(cell, 0.4f, 6, alpha(WHITE, 30));
+                            gx_rrect_box(cell, 6, cc, 1, alpha(WHITE, hs ? 150 : 46));
+                            if (cur == PAL[k])   // the pick wears a ring outside the swatch, readable on any colour
+                                gx_rrect_line((Rectangle){ cell.x - 3, cell.y - 3, sw + 6, sw + 6 }, 9, 2, ACCENT);
                             if (hs && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                                 if (rowk) CFG.sub_outline_color = PAL[k]; else CFG.sub_color = PAL[k];
                                 apply_sub_style(); consumed = true;
@@ -2172,18 +2318,18 @@ int main(int argc, char **argv) {
                     // outline width + shadow depth sliders (0–4 px)
                     for (int slk = 0; slk < 2; slk++) {
                         float *pval = slk ? &CFG.sub_shadow : &CFG.sub_outline;
-                        DrawTextEx(fSmall, slk ? "Shadow" : "Outline", (Vector2){ px, yy }, 19, 0.3f, TXT);
+                        gx_text(fSmall, slk ? "Shadow" : "Outline", (Vector2){ px, yy }, 19, 0.3f, TXT);
                         char vv[12]; snprintf(vv, sizeof vv, "%.1f px", *pval);
-                        Vector2 vm = MeasureTextEx(fSmall, vv, 19, 0.3f);
-                        DrawTextEx(fSmall, vv, (Vector2){ panelR.x + panelR.width - 18 - vm.x, yy }, 19, 0.3f, ACCENT);
+                        Vector2 vm = gx_measure(fSmall, vv, 19, 0.3f);
+                        gx_text(fSmall, vv, (Vector2){ panelR.x + panelR.width - 18 - vm.x, yy }, 19, 0.3f, ACCENT);
                         const float LO = 0.0f, HI = 4.0f;
                         Rectangle str = { px, yy + 30, iw, 6 };
                         float fr = clampf((*pval - LO) / (HI - LO), 0, 1);
-                        DrawRectangleRounded(str, 1, 6, TRK);
-                        DrawRectangleRounded((Rectangle){ str.x, str.y, str.width * fr, str.height }, 1, 6, ACCENT);
-                        scircle(str.x + str.width * fr, str.y + 3, 8, TXT);
+                        rr(str, 1, TRK);
+                        rr((Rectangle){ str.x, str.y, str.width * fr, str.height }, 1, ACCENT);
+                        gx_circle(str.x + str.width * fr, str.y + 3, 8, TXT);
                         Rectangle hit = { str.x - 4, str.y - 11, str.width + 8, 28 };
-                        if (inview && CheckCollisionPointRec(mp, hit) && IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+                        if (slider_drag(22 + slk, hit, mp, inview)) {
                             float nv = LO + clampf((mp.x - str.x) / str.width, 0, 1) * (HI - LO);
                             *pval = roundf(nv * 10.0f) / 10.0f; apply_sub_style(); consumed = true;
                         }
@@ -2192,73 +2338,78 @@ int main(int argc, char **argv) {
                 }
 
                 // about
-                DrawLineEx((Vector2){ px, yy }, (Vector2){ px + iw, yy }, 1, alpha(WHITE, 16));
+                gx_line((Vector2){ px, yy }, (Vector2){ px + iw, yy }, 1, alpha(WHITE, 16));
                 yy += 14;
-                DrawTextEx(fSmall, "ABOUT", (Vector2){ px, yy }, 15, 3.0f, alpha(ACCENT, 200));
+                gx_text(fSmall, "ABOUT", (Vector2){ px, yy }, 15, 3.0f, alpha(ACCENT, 200));
                 yy += 26;
-                DrawTextEx(fUI, "tivi", (Vector2){ px, yy }, 24, 1.5f, ACCENT);
-                DrawTextEx(fSmall, "v" TIVI_VERSION, (Vector2){ px + 54, yy + 5 }, 17, 0.3f, TXT);
+                gx_text(fUI, "tivi", (Vector2){ px, yy }, 24, 1.5f, ACCENT);
+                gx_text(fSmall, "v" TIVI_VERSION, (Vector2){ px + 54, yy + 5 }, 17, 0.3f, TXT);
                 yy += 32;
-                DrawTextEx(fSmall, "A resizable, FFmpeg-powered video player.", (Vector2){ px, yy }, 17, 0.2f, MUT); yy += 24;
-                DrawTextEx(fSmall, "FFmpeg · libass · raylib  —  public domain", (Vector2){ px, yy }, 17, 0.2f, MUT); yy += 30;
-                DrawTextEx(fSmall, "Space play · J/L seek · F fullscreen · S snapshot", (Vector2){ px, yy }, 15, 0.2f, alpha(MUT, 170)); yy += 22;
-                DrawTextEx(fSmall, "C subtitles · X audio · Q playlist · [ ] \\ speed", (Vector2){ px, yy }, 15, 0.2f, alpha(MUT, 170)); yy += 22;
-                DrawTextEx(fSmall, ", . subtitle delay · / reset delay · R repeat", (Vector2){ px, yy }, 15, 0.2f, alpha(MUT, 170)); yy += 24;
+                gx_text(fSmall, "A resizable, FFmpeg-powered video player.", (Vector2){ px, yy }, 17, 0.2f, MUT); yy += 24;
+                gx_text(fSmall, "FFmpeg · libass · raylib  —  public domain", (Vector2){ px, yy }, 17, 0.2f, MUT); yy += 30;
+                gx_text(fSmall, "Space play · J/L seek · F fullscreen · S snapshot", (Vector2){ px, yy }, 15, 0.2f, alpha(MUT, 170)); yy += 22;
+                gx_text(fSmall, "C subtitles · X audio · Q playlist · [ ] \\ speed", (Vector2){ px, yy }, 15, 0.2f, alpha(MUT, 170)); yy += 22;
+                gx_text(fSmall, ", . subtitle delay · / reset delay · R repeat", (Vector2){ px, yy }, 15, 0.2f, alpha(MUT, 170)); yy += 24;
 
-                EndScissorMode();
+                gx_scissor_end();
                 set_content_h = (yy + g_set_scroll) - viewTop;
-                if (set_content_h > viewH) {   // scrollbar
-                    float th = viewH * viewH / set_content_h;
-                    float ty2 = viewTop + (maxScroll > 0 ? (viewH - th) * (g_set_scroll / maxScroll) : 0);
-                    DrawRectangleRounded((Rectangle){ panelR.x + panelR.width - 5, ty2, 3, th }, 1, 4, alpha(ACCENT, 130));
-                }
+                scroll_chrome(viewR, panelR, g_set_scroll, set_content_h);
             }
-        }
-
-        // ---- OSD toast ----
-        if (now < g_osd_until) {
-            float k = clampf((float)((g_osd_until - now) / 0.4), 0, 1);
-            Vector2 mw = MeasureTextEx(fUI, g_osd, 26, 0.3f);
-            float ox = (W - mw.x) / 2, oy = H - CBH - 70;
-            DrawRectangleRounded((Rectangle){ ox - 20, oy - 10, mw.x + 40, 48 }, 0.5f, 10, afade(BG1, 0.74f * k));
-            DrawTextEx(fUI, g_osd, (Vector2){ ox, oy }, 26, 0.3f, afade(TXT, k));
         }
 
         // ---- right-click context menu (topmost) ----
         if (g_menu_open && menuN > 0) {
-            DrawRectangleRounded((Rectangle){ menuR.x + 3, menuR.y + 4, menuR.width, menuR.height }, 0.12f, 10, alpha(BLACK, 90));   // soft shadow
-            DrawRectangleRounded(menuR, 0.12f, 10, alpha(BG0, 250));
-            DrawRectangleRoundedLines(menuR, 0.12f, 10, alpha(WHITE, 26));
+            gx_shadow(menuR, 10, 18, 0, 6, alpha(BLACK, 130));
+            gx_rrect_box(menuR, 10, alpha(BG0, 252), 1, alpha(WHITE, 28));
             for (int i = 0; i < menuN; i++) {
                 Rectangle row = { menuR.x + 5, menuR.y + menuPad + i * menuRowH, menuR.width - 10, menuRowH };
                 bool hov = CheckCollisionPointRec(mp, row);
-                if (hov) DrawRectangleRounded(row, 0.3f, 8, alpha(ACCENT, 46));
-                DrawTextEx(fSmall, menuLbl[i], (Vector2){ menuR.x + 20, row.y + (menuRowH - 19) / 2 - 1 }, 19, 0.3f, hov ? TXT : alpha(TXT, 225));
-                if (menuDot[i]) DrawCircleV((Vector2){ menuR.x + menuR.width - 18, row.y + menuRowH / 2 }, 3.6f, ACCENT);
+                if (hov) gx_rrect(row, 7, alpha(ACCENT, 46));
+                gx_text(fSmall, menuLbl[i], (Vector2){ menuR.x + 20, row.y + (menuRowH - 19) / 2 - 1 }, 19, 0.3f, hov ? TXT : alpha(TXT, 225));
+                if (menuDot[i]) gx_circle(menuR.x + menuR.width - 18, row.y + menuRowH / 2, 3.5f, ACCENT);
             }
         }
 
         // ---- top-right notification (file added, etc.) ----
+        float noteLeft = W, noteBottom = 0;
         if (now < g_note_until) {
             float k = clampf((float)((g_note_until - now) / 0.5), 0, 1);
-            Vector2 mw = MeasureTextEx(fSmall, g_note, 19, 0.2f);
-            float bw = mw.x + 40, bh = 50;
-            float right = (g_panel != PANEL_NONE) ? panelR.x : (float)W;
-            float nx = right - bw - 16, ny = TBH + 16;
-            DrawRectangleRounded((Rectangle){ nx, ny, bw, bh }, 0.3f, 10, afade(BG0, 0.95f * k));
-            DrawRectangleRoundedLines((Rectangle){ nx, ny, bw, bh }, 0.3f, 10, afade(ACCENT, 0.45f * k));
-            DrawRectangleRounded((Rectangle){ nx, ny + 9, 4, bh - 18 }, 1, 4, afade(ACCENT, k));   // accent tick
-            draw_fit(fSmall, g_note, (Vector2){ nx + 18, ny + (bh - mw.y) / 2 }, 19, 0.2f, afade(TXT, k), bw - 30);
+            float right = (g_panel != PANEL_NONE && panelR.x > 260) ? panelR.x : W;
+            float room = right - 32 - 40;                      // a long file name shortens to fit
+            float tw = fminf(gx_measure(fSmall, g_note, 19, 0.2f).x, room);
+            Rectangle box = { PXSNAP(right - tw - 40 - 16), TBH + 16, tw + 40, 48 };
+            gx_shadow(box, 12, 14, 0, 4, afade(BLACK, 0.35f * k));
+            gx_rrect_box(box, 12, afade(BG0, 0.96f * k), 1, afade(ACCENT, 0.45f * k));
+            gx_rrect((Rectangle){ box.x + 9, box.y + 12, 4, box.height - 24 }, 2, afade(ACCENT, k));   // accent tick
+            draw_fit(fSmall, g_note, (Vector2){ box.x + 22, box.y + 13 }, 19, 0.2f, afade(TXT, k), room);
+            noteLeft = box.x; noteBottom = box.y + box.height;
+        }
+
+        // ---- OSD toast ----
+        // Top-centre: the bottom of the picture belongs to the subtitles. It drops
+        // below the notification when the two would overlap.
+        if (now < g_osd_until) {
+            float k = clampf((float)((g_osd_until - now) / 0.4), 0, 1);
+            float room = W - 64;                               // a long message shortens, never overflows
+            float tw = fminf(gx_measure(fUI, g_osd, 24, 0.3f).x, room);
+            Rectangle box = { PXSNAP((W - tw) / 2 - 20), TBH + 16, tw + 40, 46 };
+            if (box.x + box.width + 10 > noteLeft) box.y = noteBottom + 10;
+            gx_rrect(box, 12, afade(BG1, 0.78f * k));
+            draw_fit(fUI, g_osd, (Vector2){ box.x + 20, box.y + 9 }, 24, 0.3f, afade(TXT, k), room);
         }
 
         rlPopMatrix();
-        EndTextureMode();
-
-        BeginDrawing();
-        ClearBackground(BLACK);
-        DrawTexturePro(target.texture, (Rectangle){ 0, 0, (float)target.texture.width, -(float)target.texture.height },
-                       (Rectangle){ 0, 0, (float)W, (float)H }, (Vector2){ 0, 0 }, 0, WHITE);
-        EndDrawing();
+        if (g_shot) {
+            EndTextureMode();
+            if (frame == shot_frame) {
+                Image si = LoadImageFromTexture(shot_rt.texture);
+                ImageFlipVertical(&si);
+                ImageFormat(&si, PIXELFORMAT_UNCOMPRESSED_R8G8B8);   // the target's alpha is blend residue, not coverage
+                ExportImage(si, getenv("TIVI_SHOT_OUT") ? getenv("TIVI_SHOT_OUT") : "tivi_shot.png");
+                UnloadImage(si);
+            }
+            BeginDrawing(); ClearBackground(BLACK); EndDrawing();   // keeps the frame clock and event pump going
+        } else EndDrawing();
 
         // ---- autosave settings ----
         // Persist on change (checked every 2 s), not only at exit — a kill, crash or
@@ -2266,11 +2417,11 @@ int main(int argc, char **argv) {
         // Window geometry stays exit-only; mid-session moves shouldn't thrash the file.
         {
             static double last_check = 0; static ViConfig snap; static bool snap_ok = false;
-            if (now - last_check > 2.0) {
+            if (!g_shot && now - last_check > 2.0) {
                 last_check = now;
                 ViConfig cur = CFG;
                 cur.volume = g_volume; cur.always_on_top = g_aot; cur.subtitles_enabled = g_subs_on;
-                cur.letterbox_black = g_letterbox_black; cur.click_pause = g_click_pause; cur.theme = g_theme;
+                cur.letterbox_black = g_letterbox_black; cur.click_pause = g_click_pause; cur.theme = (g_theme == NTHEMES) ? -1 : g_theme;
                 if (!snap_ok) { snap = cur; snap_ok = true; }
                 else if (memcmp(&cur, &snap, sizeof cur) != 0) { viconfig_save(&cur); snap = cur; }
             }
@@ -2282,12 +2433,11 @@ int main(int argc, char **argv) {
         // only written when something actually moved.
         {
             static double last_watch = 0;
-            if (now - last_watch > 5.0) { last_watch = now; remember_current(); watch_save(); }
+            if (!g_shot && now - last_watch > 5.0) { last_watch = now; remember_current(); watch_save(); }
         }
 
         frame++;
         if (shot_frame > 0) g_last_activity = GetTime();   // keep controls visible for the shot
-        if (shot_frame > 0 && frame == shot_frame) TakeScreenshot("tivi_shot.png");
         if (shot_frame > 0 && frame == shot_frame + 3) break;
         // dev hook: scripted relative seeks (+5, +5, -5) to test seek precision headlessly
         {
@@ -2319,22 +2469,21 @@ int main(int argc, char **argv) {
                     unsigned acb, amax; audio_out_perf(&acb, &amax);
                     printf("[perf] ui: %.1f fps (worst %.0f ms)  video: %.1f fps  clock: %d stalls %d lurches (max %.0f ms)  audio-cb: %u/win max %u fr  win %dx%d\n",
                            n / (t - w0), worst * 1000.0, g_perf_vidupd / (t - w0),
-                           stalls, lurches, maxstep * 1000.0, acb, amax, W, H);
+                           stalls, lurches, maxstep * 1000.0, acb, amax, GetScreenWidth(), GetScreenHeight());
                     fflush(stdout);
                     w0 = t; n = 0; worst = 0; g_perf_vidupd = 0; stalls = lurches = 0; maxstep = 0;
                 }
             }
         }
     }
-    UnloadRenderTexture(target);
+    if (shot_rt.id) UnloadRenderTexture(shot_rt);
 
     // ---- persist + cleanup ----
     CFG.volume = g_volume; CFG.always_on_top = g_aot; CFG.subtitles_enabled = g_subs_on; CFG.letterbox_black = g_letterbox_black;
-    CFG.click_pause = g_click_pause; CFG.theme = g_theme;
+    CFG.click_pause = g_click_pause; CFG.theme = (g_theme == NTHEMES) ? -1 : g_theme;
     if (g_fullscreen) { CFG.win_x = g_fs_x; CFG.win_y = g_fs_y; CFG.win_w = g_fs_w; CFG.win_h = g_fs_h; CFG.has_win = true; }   // pre-fullscreen geometry, not the monitor cover
     else if (!g_maximized && !os_is_zoomed(GetWindowHandle())) { Vector2 wp = GetWindowPosition(); CFG.win_x = (int)wp.x; CFG.win_y = (int)wp.y; CFG.win_w = GetScreenWidth(); CFG.win_h = GetScreenHeight(); CFG.has_win = true; }
-    viconfig_save(&CFG);
-    remember_current(); watch_save();   // last position before the player goes away
+    if (!g_shot) { viconfig_save(&CFG); remember_current(); watch_save(); }   // last position before the player goes away
     mediakeys_shutdown();   // drop the OS media session before the window goes
     menubar_shutdown();   // "bye" to Hisashi before the (slow) FFmpeg teardown
 
@@ -2346,7 +2495,7 @@ int main(int argc, char **argv) {
     XSTAGE("subs_destroy");     subs_destroy(SUB);
     XSTAGE("textures");         destroy_textures();
     XSTAGE("yuvtex");           yuvtex_destroy(&g_yuv);
-    XSTAGE("shader");           UnloadShader(adjShader);
+    XSTAGE("shader");           UnloadShader(adjShader); gx_shutdown();
     XSTAGE("audio_shutdown");   audio_out_shutdown();
     XSTAGE("close_audio");      CloseAudioDevice();
     XSTAGE("close_window");     CloseWindow();
