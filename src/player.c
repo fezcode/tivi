@@ -822,7 +822,9 @@ bool player_open(Player *p, const char *path) {
 
     p->duration = (p->fmt->duration != AV_NOPTS_VALUE) ? (double)p->fmt->duration / AV_TIME_BASE : 0.0;
     AVDictionaryEntry *mt = av_dict_get(p->fmt->metadata, "title", NULL, 0);
-    if (mt && mt->value) str_copy(p->title, sizeof(p->title), mt->value);
+    const char *tv = (mt && mt->value) ? mt->value : NULL;
+    while (tv && (*tv == ' ' || *tv == '\t' || *tv == '\r' || *tv == '\n')) tv++;
+    if (tv && *tv) str_copy(p->title, sizeof(p->title), tv);
     else {
         const char *b = strrchr(path, '/'); const char *b2 = strrchr(path, '\\');
         if (b2 > b) b = b2;

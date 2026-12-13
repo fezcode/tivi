@@ -26,7 +26,7 @@
 #include <string.h>
 #include <time.h>
 
-#define TIVI_VERSION "0.6.0"
+#define TIVI_VERSION "0.6.1"
 
 // All UI drawing goes through gx: shapes are anti-aliased analytically and text is
 // rasterized at its on-screen pixel size, so the UI renders straight to the
