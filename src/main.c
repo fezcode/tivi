@@ -26,7 +26,7 @@
 #include <string.h>
 #include <time.h>
 
-#define TIVI_VERSION "0.6.2"
+#define TIVI_VERSION "0.6.3"
 
 // All UI drawing goes through gx: shapes are anti-aliased analytically and text is
 // rasterized at its on-screen pixel size, so the UI renders straight to the
@@ -842,17 +842,14 @@ static void toggle_fullscreen(void) {
         os_round_window(hwnd, false);
         os_snap_set_enabled(false);   // no caption-drag / edge-resize while fullscreen
         SetWindowState(FLAG_WINDOW_TOPMOST);                 // cover the taskbar
-        // Cover the monitor but 1px larger on every side, so the client area does
-        // NOT exactly match the monitor. That stops Windows from engaging
-        // "fullscreen optimizations" (flip-model / exclusive-style presentation),
-        // which is what made it behave like a game and pop the NVIDIA overlay.
-        SetWindowPosition((int)mp.x - 1, (int)mp.y - 1);
-        SetWindowSize(GetMonitorWidth(m) + 2, GetMonitorHeight(m) + 2);
+        if (!os_fullscreen_enter(hwnd)) {
+            SetWindowPosition((int)mp.x, (int)mp.y);
+            SetWindowSize(GetMonitorWidth(m), GetMonitorHeight(m));
+        }
         g_fullscreen = true;
     } else {
         if (!g_aot) ClearWindowState(FLAG_WINDOW_TOPMOST);
-        SetWindowSize(g_fs_w, g_fs_h);
-        SetWindowPosition(g_fs_x, g_fs_y);
+        if (!os_fullscreen_leave(hwnd)) { SetWindowSize(g_fs_w, g_fs_h); SetWindowPosition(g_fs_x, g_fs_y); }
         os_snap_set_enabled(true);
         if (g_fs_was_zoomed && !os_is_zoomed(hwnd)) os_native_maximize_toggle(hwnd);
         g_fs_was_zoomed = false;

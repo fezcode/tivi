@@ -140,8 +140,47 @@ static WNDPROC g_snap_prev;
 static int g_snap_on = 1;
 static int g_cap_left, g_cap_right, g_cap_h, g_border;
 
+// ---- fullscreen cover ----
+static bool     g_cover;          // the window is covering a monitor
+static RECT     g_cover_back;     // where it goes back to
+static LONG_PTR g_cover_frame;    // frame style bits taken off meanwhile
+
+// The monitor's rect plus 1px on one side. Matching the monitor exactly makes
+// Windows / the GPU driver treat us as a fullscreen game (flip-model present,
+// NVIDIA overlay). The extra pixel goes where no other monitor would show it;
+// with neighbours on all four sides we take the exact match over a visible sliver.
+static RECT cover_rect(HMONITOR mon) {
+    MONITORINFO mi; mi.cbSize = sizeof(mi);
+    RECT r = { 0, 0, 0, 0 };
+    if (!GetMonitorInfo(mon, &mi)) return r;
+    r = mi.rcMonitor;
+    RECT below = { r.left, r.bottom, r.right, r.bottom + 1 }, above = { r.left, r.top - 1, r.right, r.top };
+    RECT left  = { r.left - 1, r.top, r.left, r.bottom },     right = { r.right, r.top, r.right + 1, r.bottom };
+    if      (!MonitorFromRect(&below, MONITOR_DEFAULTTONULL)) r.bottom++;
+    else if (!MonitorFromRect(&above, MONITOR_DEFAULTTONULL)) r.top--;
+    else if (!MonitorFromRect(&left,  MONITOR_DEFAULTTONULL)) r.left--;
+    else if (!MonitorFromRect(&right, MONITOR_DEFAULTTONULL)) r.right++;
+    return r;
+}
+
 static LRESULT CALLBACK snap_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    case WM_WINDOWPOSCHANGING: {
+        // While covering a monitor, whatever else moves or sizes us (Windows has
+        // been seen adding the 8px resize frame all round, which bled onto the next
+        // screen) ends up as a cover of the monitor it aimed for.
+        WINDOWPOS *p = (WINDOWPOS *)lp;
+        if (!g_cover || IsIconic(h) || p->x <= -32000 || (p->flags & (SWP_NOMOVE | SWP_NOSIZE)) == (SWP_NOMOVE | SWP_NOSIZE)) break;
+        RECT now; GetWindowRect(h, &now);
+        if (p->flags & SWP_NOMOVE) { p->x = now.left; p->y = now.top; }
+        if (p->flags & SWP_NOSIZE) { p->cx = now.right - now.left; p->cy = now.bottom - now.top; }
+        RECT want = { p->x, p->y, p->x + p->cx, p->y + p->cy };
+        RECT c = cover_rect(MonitorFromRect(&want, MONITOR_DEFAULTTONEAREST));
+        if (c.right <= c.left) break;
+        p->x = c.left; p->y = c.top; p->cx = c.right - c.left; p->cy = c.bottom - c.top;
+        p->flags &= ~(UINT)(SWP_NOMOVE | SWP_NOSIZE);
+        return 0;
+    }
     case WM_NCCALCSIZE:
         if (wp) {
             // client area = whole window. When natively maximized, Windows hangs
@@ -193,6 +232,28 @@ void os_enable_snap(void *hwnd, int cap_left, int cap_right, int cap_h, int bord
 }
 
 bool os_snap_active(void) { return g_snap_prev != NULL; }
+
+bool os_fullscreen_enter(void *hwnd) {
+    HWND h = (HWND)hwnd;
+    if (!g_snap_prev || g_cover) return false;
+    RECT c = cover_rect(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST));
+    if (c.right <= c.left || !GetWindowRect(h, &g_cover_back)) return false;
+    LONG_PTR st = GetWindowLongPtrW(h, GWL_STYLE);
+    g_cover_frame = st & (WS_CAPTION | WS_THICKFRAME);
+    SetWindowLongPtrW(h, GWL_STYLE, st & ~g_cover_frame);   // no frame → no shadow, no frame-sized "corrections"
+    g_cover = true;
+    SetWindowPos(h, NULL, c.left, c.top, c.right - c.left, c.bottom - c.top, SWP_NOZORDER | SWP_FRAMECHANGED);
+    return true;
+}
+bool os_fullscreen_leave(void *hwnd) {
+    HWND h = (HWND)hwnd;
+    if (!g_cover) return false;
+    g_cover = false;
+    SetWindowLongPtrW(h, GWL_STYLE, GetWindowLongPtrW(h, GWL_STYLE) | g_cover_frame);
+    RECT b = g_cover_back;
+    SetWindowPos(h, NULL, b.left, b.top, b.right - b.left, b.bottom - b.top, SWP_NOZORDER | SWP_FRAMECHANGED);
+    return true;
+}
 void os_snap_set_enabled(bool on) { g_snap_on = on ? 1 : 0; }
 void os_snap_zones(int cap_left, int cap_right, int cap_h, int border) {
     g_cap_left = cap_left; g_cap_right = cap_right; g_cap_h = cap_h; g_border = border;
@@ -250,6 +311,8 @@ bool os_work_area(void *hwnd, int *x, int *y, int *w, int *h) { (void)hwnd;(void
 void os_console_attach(void) {}
 void os_enable_snap(void *hwnd, int cap_left, int cap_right, int cap_h, int border) { (void)hwnd;(void)cap_left;(void)cap_right;(void)cap_h;(void)border; }
 bool os_snap_active(void) { return false; }
+bool os_fullscreen_enter(void *hwnd) { (void)hwnd; return false; }
+bool os_fullscreen_leave(void *hwnd) { (void)hwnd; return false; }
 void os_snap_set_enabled(bool on) { (void)on; }
 void os_snap_zones(int cap_left, int cap_right, int cap_h, int border) { (void)cap_left;(void)cap_right;(void)cap_h;(void)border; }
 bool os_is_zoomed(void *hwnd) { (void)hwnd; return false; }

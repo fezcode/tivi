@@ -43,6 +43,10 @@ void os_snap_set_enabled(bool on);      // suspend hit-testing (fullscreen)
 void os_snap_zones(int cap_left, int cap_right, int cap_h, int border);   // re-size the zones (DPI change)
 bool os_is_zoomed(void *hwnd);          // natively maximized (snap / Win+Up)?
 void os_native_maximize_toggle(void *hwnd);
+// Cover the window's monitor without touching the ones next to it, and go back.
+// False = not handled here (non-Windows, or no snap); the caller does it itself.
+bool os_fullscreen_enter(void *hwnd);
+bool os_fullscreen_leave(void *hwnd);
 
 // Keep the machine awake during playback: 0 = normal idle behaviour,
 // 1 = no system sleep (audio), 2 = no system sleep and no display sleep (video).
