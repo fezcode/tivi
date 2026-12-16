@@ -95,9 +95,11 @@ bool    player_sub_is_bitmap(Player *p);
 // Drain one decoded text subtitle event. Caller must free *ass_out. Returns
 // false when the queue is empty. start/dur are in milliseconds (file timeline).
 bool    player_pop_sub_text(Player *p, long long *start_ms, long long *dur_ms, char **ass_out);
-// Bitmap subtitles: returns the overlay (video-sized RGBA) active at the current
-// clock, or false if none. Buffer owned by the player.
-bool    player_active_sub_bitmap(Player *p, uint8_t **rgba, int *w, int *h);
+// Bitmap subtitles: the image active at the current clock, or false if none.
+// w*h RGBA placed at (x,y) on the track's own canvas_w*canvas_h canvas, which may
+// be larger than the video (cropped encodes). Buffer owned by the player.
+typedef struct { const uint8_t *rgba; int x, y, w, h, canvas_w, canvas_h; } SubImage;
+bool    player_active_sub_bitmap(Player *p, SubImage *out);
 // Bumped whenever the selected subtitle track changes (UI resets its ASS track).
 unsigned player_sub_generation(Player *p);
 

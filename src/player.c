@@ -16,6 +16,7 @@
 #include <libavutil/time.h>
 
 #include <math.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -60,7 +61,8 @@ static void msleep(int ms)      { struct timespec t = { ms / 1000, (long)(ms % 1
 #define NO_REQ (-2)
 
 typedef struct { long long start_ms, dur_ms; char *ass; } SubText;
-typedef struct { long long start_ms, end_ms; uint8_t *rgba; int w, h; } SubBmp;
+// w*h RGBA image at (x,y) on a canvas of cw*ch; rgba == NULL means "clear the screen"
+typedef struct { long long start_ms, end_ms; uint8_t *rgba; int x, y, w, h, cw, ch; } SubBmp;
 
 struct Player {
     AVFormatContext *fmt;
@@ -113,6 +115,7 @@ struct Player {
     SubText subq[SUBQ]; int subqh, subqn;
     SubBmp  sbq[SBQ];   int sbqh, sbqn;
     SubBmp  cur_bmp;    bool cur_bmp_valid;       // UI-owned active bitmap sub
+    bool    bmp_flush;                            // seek/track switch → UI drops cur_bmp
     uint8_t *sub_header; int sub_header_size; bool sub_is_bitmap; unsigned sub_gen;
 
     // pitch-preserving speed: atempo filter graph at the decoder's native format
@@ -486,32 +489,49 @@ static void decode_audio(Player *p, AVPacket *pkt, AVFrame *frame) {
     }
 }
 
+static void push_bitmap_sub(Player *p, SubBmp b) {
+    M_lock(&p->lock);
+    if (p->sbqn == SBQ) { free(p->sbq[p->sbqh].rgba); p->sbqh = (p->sbqh + 1) % SBQ; p->sbqn--; }
+    p->sbq[(p->sbqh + p->sbqn) % SBQ] = b; p->sbqn++;
+    M_unlock(&p->lock);
+}
+
+// Image subs are authored on their own canvas, which need not match the video:
+// Blu-ray PGS is 1920x1080 even when the encode cropped the black bars off, and
+// its lines then sit partly or wholly below the picture. So keep the image
+// uncropped with its canvas position and let the UI place it.
 static void blit_bitmap_sub(Player *p, AVSubtitle *sub, long long start_ms, long long end_ms) {
-    uint8_t *rgba = (uint8_t *)calloc((size_t)p->vw * p->vh * 4, 1);
+    int x0 = INT_MAX, y0 = INT_MAX, x1 = INT_MIN, y1 = INT_MIN;
+    for (unsigned r = 0; r < sub->num_rects; r++) {
+        AVSubtitleRect *rc = sub->rects[r];
+        if (rc->type != SUBTITLE_BITMAP || !rc->data[0] || !rc->data[1] || rc->w <= 0 || rc->h <= 0) continue;
+        if (rc->x < x0) x0 = rc->x;
+        if (rc->y < y0) y0 = rc->y;
+        if (rc->x + rc->w > x1) x1 = rc->x + rc->w;
+        if (rc->y + rc->h > y1) y1 = rc->y + rc->h;
+    }
+    if (x1 <= x0 || y1 <= y0) return;
+    int w = x1 - x0, h = y1 - y0;
+    uint8_t *rgba = (uint8_t *)calloc((size_t)w * h, 4);
     if (!rgba) return;
     for (unsigned r = 0; r < sub->num_rects; r++) {
         AVSubtitleRect *rc = sub->rects[r];
         if (rc->type != SUBTITLE_BITMAP || !rc->data[0] || !rc->data[1]) continue;
         const uint32_t *pal = (const uint32_t *)rc->data[1];
         for (int y = 0; y < rc->h; y++) {
-            int py = rc->y + y; if (py < 0 || py >= p->vh) continue;
             const uint8_t *srow = rc->data[0] + (size_t)y * rc->linesize[0];
-            for (int x = 0; x < rc->w; x++) {
-                int px = rc->x + x; if (px < 0 || px >= p->vw) continue;
+            uint8_t *d = rgba + ((size_t)(rc->y - y0 + y) * w + (rc->x - x0)) * 4;
+            for (int x = 0; x < rc->w; x++, d += 4) {
                 uint32_t c = pal[srow[x]];
                 uint8_t a = (c >> 24) & 0xff;
                 if (!a) continue;
-                uint8_t *d = rgba + ((size_t)py * p->vw + px) * 4;
                 d[0] = (c >> 16) & 0xff; d[1] = (c >> 8) & 0xff; d[2] = c & 0xff; d[3] = a;
             }
         }
     }
-    M_lock(&p->lock);
-    if (p->sbqn == SBQ) { free(p->sbq[p->sbqh].rgba); p->sbqh = (p->sbqh + 1) % SBQ; p->sbqn--; }
-    int t = (p->sbqh + p->sbqn) % SBQ;
-    p->sbq[t].start_ms = start_ms; p->sbq[t].end_ms = end_ms; p->sbq[t].rgba = rgba;
-    p->sbq[t].w = p->vw; p->sbq[t].h = p->vh; p->sbqn++;
-    M_unlock(&p->lock);
+    int cw = p->sdec->width, ch = p->sdec->height;
+    if (cw <= 0 || ch <= 0) { cw = p->vw; ch = p->vh; }
+    push_bitmap_sub(p, (SubBmp){ start_ms, end_ms, rgba, x0, y0, w, h, cw, ch });
 }
 
 static void decode_sub(Player *p, AVPacket *pkt) {
@@ -539,6 +559,8 @@ static void decode_sub(Player *p, AVPacket *pkt) {
         M_unlock(&p->lock);
     }
     if (any_bitmap) blit_bitmap_sub(p, &sub, start_ms, start_ms + dur_ms);
+    // PGS/DVB lines carry no real end time: an empty event is what takes them down
+    else if (p->sub_is_bitmap && sub.num_rects == 0) push_bitmap_sub(p, (SubBmp){ .start_ms = start_ms, .end_ms = LLONG_MAX });
     avsubtitle_free(&sub);
 }
 
@@ -564,6 +586,7 @@ static void do_seek(Player *p, double target) {
     M_lock(&p->lock);
     while (p->vqn > 0) { p->vfree[p->nfree++] = p->vq[p->vqh].buf; p->vqh = (p->vqh + 1) % VPOOL; p->vqn--; }
     clear_sub_queues(p);
+    p->bmp_flush = true;
     p->v_clock = target; p->audio_pts_running = target;
     p->demux_eof = false; p->reached_eof = false;
     C_wakeall(&p->cond);
@@ -690,6 +713,33 @@ static void switch_sub(Player *p, int idx) {
             p->sub_header_size = ctx->subtitle_header_size;
         }
     }
+}
+
+// Event count from the mkvmerge statistics tags, or 0 if the file has none.
+static long long sub_event_count(const AVStream *st) {
+    const AVDictionaryEntry *e = av_dict_get(st->metadata, "NUMBER_OF_FRAMES", NULL, AV_DICT_IGNORE_SUFFIX);
+    return e ? atoll(e->value) : 0;
+}
+
+// FFmpeg's default pick only looks at the first few packets, so it can land on a
+// fragment (say, 30 lines covering the intro) beside the real track. If the pick
+// isn't flagged default/forced and a track in the same language has several times
+// the events, take the fullest such track.
+static int prefer_full_sub(AVFormatContext *fmt, int pick) {
+    if (pick < 0) return pick;
+    const AVStream *cur = fmt->streams[pick];
+    long long best = sub_event_count(cur) * 4;
+    if (best <= 0 || (cur->disposition & (AV_DISPOSITION_DEFAULT | AV_DISPOSITION_FORCED))) return pick;
+    const AVDictionaryEntry *cl = av_dict_get(cur->metadata, "language", NULL, 0);
+    for (unsigned i = 0; i < fmt->nb_streams; i++) {
+        const AVStream *st = fmt->streams[i];
+        if (st->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE || (st->disposition & AV_DISPOSITION_FORCED)) continue;
+        const AVDictionaryEntry *l = av_dict_get(st->metadata, "language", NULL, 0);
+        if (strcmp(l ? l->value : "", cl ? cl->value : "") != 0) continue;
+        long long n = sub_event_count(st);
+        if (n > best) { best = n; pick = (int)i; }
+    }
+    return pick;
 }
 
 static void decode_loop(Player *p) {
@@ -851,6 +901,7 @@ bool player_open(Player *p, const char *path) {
         }
     }
     if (as >= 0) switch_audio(p, as);
+    ss = prefer_full_sub(p->fmt, ss);
     if (ss >= 0) switch_sub(p, ss);
 
     if (!p->has_video && !p->has_audio) {
@@ -974,13 +1025,14 @@ void player_update(Player *p, double dt) {
     // advance the active bitmap subtitle (UI-owned)
     long long now_ms = (long long)(master * 1000.0);
     M_lock(&p->lock);
-    if (p->cur_bmp_valid && now_ms > p->cur_bmp.end_ms) { free(p->cur_bmp.rgba); p->cur_bmp.rgba = NULL; p->cur_bmp_valid = false; }
+    if (p->cur_bmp_valid && (p->bmp_flush || now_ms > p->cur_bmp.end_ms)) { free(p->cur_bmp.rgba); p->cur_bmp.rgba = NULL; p->cur_bmp_valid = false; }
+    p->bmp_flush = false;
     while (p->sbqn > 0) {
         SubBmp *s = &p->sbq[p->sbqh];
         if (s->end_ms < now_ms) { free(s->rgba); p->sbqh = (p->sbqh + 1) % SBQ; p->sbqn--; continue; }
         if (s->start_ms <= now_ms) {
             if (p->cur_bmp_valid) free(p->cur_bmp.rgba);
-            p->cur_bmp = *s; p->cur_bmp_valid = true;
+            p->cur_bmp = *s; p->cur_bmp_valid = (s->rgba != NULL);
             p->sbqh = (p->sbqh + 1) % SBQ; p->sbqn--;
         } else break;
     }
@@ -1093,10 +1145,13 @@ bool player_pop_sub_text(Player *p, long long *start_ms, long long *dur_ms, char
     return true;
 }
 
-bool player_active_sub_bitmap(Player *p, uint8_t **rgba, int *w, int *h) {
+bool player_active_sub_bitmap(Player *p, SubImage *out) {
     M_lock(&p->lock);
     bool ok = p->cur_bmp_valid && p->cur_bmp.rgba;
-    if (ok) { *rgba = p->cur_bmp.rgba; *w = p->cur_bmp.w; *h = p->cur_bmp.h; }
+    if (ok) {
+        const SubBmp *b = &p->cur_bmp;
+        *out = (SubImage){ b->rgba, b->x, b->y, b->w, b->h, b->cw, b->ch };
+    }
     M_unlock(&p->lock);
     return ok;
 }

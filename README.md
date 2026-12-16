@@ -92,6 +92,8 @@ Settings live in `%APPDATA%\tivi` (macOS: `~/.tivi-config.ini`) and survive unin
 ## Usage
 
 - **Open**: drag files or folders onto the window, click the **`+`** button, or press `O`.
+- **Default player** (Windows): the installer adds tivi to *Open with* and to Settings › Apps ›
+  Default apps for every video and audio type it opens. Your current defaults stay until you pick it.
 - **Subtitles**: a matching file next to the video loads by itself; otherwise drag one onto the
   window, or CC panel › *Load subtitle file…*  The CC panel also holds the delay nudge.
 - **Resize**: drag any window edge or corner. **Move**: drag the top bar.

@@ -26,7 +26,7 @@
 #include <string.h>
 #include <time.h>
 
-#define TIVI_VERSION "0.6.1"
+#define TIVI_VERSION "0.6.2"
 
 // All UI drawing goes through gx: shapes are anti-aliased analytically and text is
 // rasterized at its on-screen pixel size, so the UI renders straight to the
@@ -479,6 +479,7 @@ static void ensure_stex(int w, int h) {
     Image im = GenImageColor(w, h, BLANK);
     stex = LoadTextureFromImage(im); UnloadImage(im);
     SetTextureFilter(stex, TEXTURE_FILTER_BILINEAR);
+    SetTextureWrap(stex, TEXTURE_WRAP_CLAMP);
     stex_valid = true; stex_w = w; stex_h = h;
 }
 
@@ -1663,9 +1664,25 @@ int main(int argc, char **argv) {
                     svr.y -= roundf(lift * S) / S;
                 }
                 if (g_sub_source == SUB_EMBEDDED && player_sub_is_bitmap(P)) {
-                    uint8_t *sb; int sw, sh;
-                    if (player_active_sub_bitmap(P, &sb, &sw, &sh)) { ensure_stex(sw, sh); UpdateTexture(stex, sb);
-                        DrawTexturePro(stex, (Rectangle){ 0, 0, (float)sw, (float)sh }, svr, (Vector2){ 0, 0 }, 0, WHITE); }
+                    // Centre the subtitle canvas on the picture, covering it: equal
+                    // sizes map 1:1, a cropped encode gets its missing bars back.
+                    // Lines may land in the letterbox, but never off the window or
+                    // under the control bar.
+                    static float floor_y = 0;
+                    float want_floor = ctl ? H - CBH - 14 : H - 12;
+                    floor_y = (floor_y > 0) ? approach(floor_y, want_floor, (float)dt) : want_floor;
+                    SubImage si;
+                    if (player_active_sub_bitmap(P, &si)) {
+                        float k = fmaxf(vw / si.canvas_w, vh / si.canvas_h);   // canvas px → video px
+                        float kx = k * vr.width / vw, ky = k * vr.height / vh; // canvas px → screen
+                        Rectangle d = { vr.x + vr.width  / 2 + (si.x - si.canvas_w / 2.0f) * kx,
+                                        vr.y + vr.height / 2 + (si.y - si.canvas_h / 2.0f) * ky,
+                                        si.w * kx, si.h * ky };
+                        d.y = fmaxf(0, fminf(d.y, floor_y - d.height));
+                        d.x = fmaxf(0, fminf(d.x, W - d.width));
+                        ensure_stex(si.w, si.h); UpdateTexture(stex, si.rgba);
+                        DrawTexturePro(stex, (Rectangle){ 0, 0, (float)si.w, (float)si.h }, d, (Vector2){ 0, 0 }, 0, WHITE);
+                    }
                 } else if (g_sub_source != SUB_NONE) {
                     // Render the libass overlay at the on-screen video size (not the
                     // video's native size) so glyphs rasterize at display resolution —
