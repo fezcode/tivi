@@ -90,6 +90,7 @@ void viconfig_defaults(ViConfig *c) {
     c->gpu_convert = true;
     c->hisashi_menubar = true;
     c->resume_playback = true;
+    c->continue_last   = false;
     c->sub_auto        = true;
     c->sub_auto_lang[0] = 0;       // no preference — take whatever sits next to the video
     snprintf(c->sub_font, sizeof(c->sub_font), "%s", "sans-serif");
@@ -104,8 +105,13 @@ void viconfig_defaults(ViConfig *c) {
 static bool parse_file(ViConfig *c, const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) return false;
-    char line[256];
+    char line[1100];               // last_file holds a whole path
     while (fgets(line, sizeof(line), f)) {
+        if (!strncmp(line, "last_file=", 10)) {
+            line[strcspn(line, "\r\n")] = 0;
+            snprintf(c->last_file, sizeof(c->last_file), "%.*s", (int)sizeof(c->last_file) - 1, line + 10);
+            continue;
+        }
         char key[64]; float fv; int iv; unsigned uv; char sv[64];
         if (sscanf(line, " %63[^= ] = %f", key, &fv) == 2) {
             if      (!strcmp(key, "volume"))     c->volume = fv;
@@ -132,6 +138,7 @@ static bool parse_file(ViConfig *c, const char *path) {
             else if (!strcmp(key, "gpu_convert"))       c->gpu_convert = iv != 0;
             else if (!strcmp(key, "hisashi_menubar"))   c->hisashi_menubar = iv != 0;
             else if (!strcmp(key, "resume_playback"))   c->resume_playback = iv != 0;
+            else if (!strcmp(key, "continue_last"))     c->continue_last = iv != 0;
             else if (!strcmp(key, "sub_auto"))          c->sub_auto = iv != 0;
             else if (!strcmp(key, "win_x")) { c->win_x = iv; c->has_win = true; }
             else if (!strcmp(key, "win_y"))  c->win_y = iv;
@@ -189,6 +196,10 @@ bool viconfig_save(const ViConfig *c) {
     fprintf(f, "gpu_convert=%d\n",  c->gpu_convert ? 1 : 0);
     fprintf(f, "hisashi_menubar=%d\n", c->hisashi_menubar ? 1 : 0);
     fprintf(f, "resume_playback=%d\n", c->resume_playback ? 1 : 0);
+    if (c->continue_last) {                        // off leaves no trace in the file
+        fprintf(f, "continue_last=1\n");
+        if (c->last_file[0]) fprintf(f, "last_file=%s\n", c->last_file);
+    }
     fprintf(f, "sub_auto=%d\n",        c->sub_auto ? 1 : 0);
     fprintf(f, "sub_auto_lang=%s\n",   c->sub_auto_lang);
     fprintf(f, "sub_font=%s\n",         c->sub_font);

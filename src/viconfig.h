@@ -30,6 +30,11 @@ typedef struct {
 
     bool  resume_playback;   // reopen a file where it was left off (see watch.h)
 
+    // Started without a file: carry on with the last one. Only that one path is
+    // kept, and only while the option is on ("" = nothing to continue).
+    bool  continue_last;
+    char  last_file[1024];
+
     // Sidecar subtitles: movie.mkv picks up movie.srt / movie.en.srt on open.
     bool  sub_auto;              // look for a matching subtitle file next to the video
     char  sub_auto_lang[8];      // preferred language tag ("" = take whatever is there)

@@ -26,7 +26,7 @@
 #include <string.h>
 #include <time.h>
 
-#define TIVI_VERSION "0.6.3"
+#define TIVI_VERSION "0.6.4"
 
 // All UI drawing goes through gx: shapes are anti-aliased analytically and text is
 // rasterized at its on-screen pixel size, so the UI renders straight to the
@@ -663,6 +663,10 @@ static void autoload_sidecar_subs(const char *video) {
 // Note where we are in the file that is still open, so reopening it later picks
 // up here. A file watched to the end is forgotten instead — resuming at the
 // credits is worse than starting over.
+static void set_last_file(const char *path) {
+    snprintf(CFG.last_file, sizeof CFG.last_file, "%s", (CFG.continue_last && path) ? path : "");
+}
+
 static void remember_current(void) {
     if (!player_is_open(P)) return;
     const char *path = player_path(P);
@@ -672,9 +676,18 @@ static void remember_current(void) {
     WatchEntry e = { finished ? 0.0 : pos, dur, g_sub_delay_ms };
     if (e.position < 5.0 && e.sub_delay_ms == 0) watch_forget(path);
     else watch_put(path, &e);
+
+    // What the next start continues with: this file, or once it is over (the
+    // credits count) whatever is queued after it.
+    bool over = finished || (dur > RESUME_TAIL * 5 && pos >= dur - RESUME_TAIL);
+    int  nxt  = playlist_index(&PL) + 1;
+    if (!over) set_last_file(path);
+    else set_last_file(!playlist_shuffle(&PL) && nxt < playlist_count(&PL) ? PL.paths[nxt] : NULL);
 }
 
-static void load_file_ex(const char *path, bool allow_resume) {
+typedef enum { RESUME_NO, RESUME_IF_ENABLED, RESUME_ALWAYS } ResumeMode;
+
+static void load_file_ex(const char *path, ResumeMode resume) {
     if (!path) return;
     remember_current();                    // the outgoing file keeps its place
     if (!player_open(P, path)) { osd("Can't open: %s", player_error(P)); return; }
@@ -687,9 +700,11 @@ static void load_file_ex(const char *path, bool allow_resume) {
     bool known = watch_get(path, &we);
     g_sub_delay_ms = known ? we.sub_delay_ms : 0;   // the nudge belongs to this file
     autoload_sidecar_subs(path);
+    set_last_file(path);
 
     player_play(P);
-    if (allow_resume && CFG.resume_playback && known && we.position > RESUME_MIN) {
+    bool want = resume == RESUME_ALWAYS || (resume == RESUME_IF_ENABLED && CFG.resume_playback);
+    if (want && known && we.position > RESUME_MIN) {
         double dur = player_duration(P);
         if (dur <= 0 || we.position < dur - RESUME_TAIL) {
             player_seek(P, we.position);
@@ -699,7 +714,7 @@ static void load_file_ex(const char *path, bool allow_resume) {
     }
     g_last_activity = GetTime();
 }
-static void load_file(const char *path) { load_file_ex(path, true); }
+static void load_file(const char *path) { load_file_ex(path, RESUME_IF_ENABLED); }
 
 // Reopen the current file in place (used when a setting like hardware decoding
 // only takes effect at decoder-open time), preserving position, speed and state.
@@ -708,7 +723,7 @@ static void reload_current(void) {
     char path[1024]; snprintf(path, sizeof path, "%s", player_path(P));
     double pos = player_position(P), spd = player_speed(P);
     bool was_playing = player_is_playing(P);
-    load_file_ex(path, false);   // the seek below is the resume, to the live position
+    load_file_ex(path, RESUME_NO);   // the seek below is the resume, to the live position
     player_set_speed(P, spd);
     if (pos > 0) player_seek(P, pos);
     if (!was_playing) player_pause(P);
@@ -1088,6 +1103,11 @@ int main(int argc, char **argv) {
     const char *argSub = NULL;
     for (int i = 1; i < argn; i++) if (args[i][0] != '-') { if (is_sub_ext(args[i])) argSub = args[i]; else playlist_add(&PL, args[i]); }
     if (playlist_count(&PL) > 0) load_file(playlist_current(&PL));
+    else if (CFG.continue_last && CFG.last_file[0] && !g_shot) {   // started bare: carry on with the last file
+        playlist_add(&PL, CFG.last_file);
+        load_file_ex(playlist_current(&PL), RESUME_ALWAYS);
+        if (!player_is_open(P)) playlist_clear(&PL);   // moved, deleted or on an unplugged drive
+    }
     if (argSub && player_is_open(P)) load_external_subs(argSub);
     if (playlist_count(&PL) == 1 && player_is_open(P)) autoqueue_siblings(playlist_current(&PL));
 
@@ -2042,11 +2062,11 @@ int main(int argc, char **argv) {
                 float yy = viewTop + 6 - g_set_scroll;
 
                 // toggles
-                const char *labels[7] = { "Always on top", "Black letterbox", "Shuffle", "Click video to pause",
-                                          "Auto-queue folder", "Resume playback", "Pin controls" };
-                bool st[7] = { g_aot, g_letterbox_black, playlist_shuffle(&PL), g_click_pause,
-                               CFG.auto_queue, CFG.resume_playback, CFG.pin_controls };
-                for (int i = 0; i < 7; i++) {
+                const char *labels[8] = { "Always on top", "Black letterbox", "Shuffle", "Click video to pause",
+                                          "Auto-queue folder", "Resume playback", "Continue last file", "Pin controls" };
+                bool st[8] = { g_aot, g_letterbox_black, playlist_shuffle(&PL), g_click_pause,
+                               CFG.auto_queue, CFG.resume_playback, CFG.continue_last, CFG.pin_controls };
+                for (int i = 0; i < 8; i++) {
                     Rectangle row = { px - 6, yy - 6, iw + 12, 46 };
                     bool hov = inview && CheckCollisionPointRec(mp, row);
                     if (hov) rr(row, 0.3f, alpha(WHITE, 10));
@@ -2061,6 +2081,9 @@ int main(int argc, char **argv) {
                         else if (i == 4) { CFG.auto_queue = !CFG.auto_queue; osd("Auto-queue folder %s", CFG.auto_queue ? "on" : "off"); }
                         else if (i == 5) { CFG.resume_playback = !CFG.resume_playback;
                                            osd(CFG.resume_playback ? "Resume where you left off" : "Always start from the beginning"); }
+                        else if (i == 6) { CFG.continue_last = !CFG.continue_last;
+                                           set_last_file(player_is_open(P) ? player_path(P) : NULL);
+                                           osd(CFG.continue_last ? "Starts with the last file" : "Starts empty"); }
                         else { CFG.pin_controls = !CFG.pin_controls; osd(CFG.pin_controls ? "Controls pinned" : "Controls auto-hide"); }
                         consumed = true;
                     }
@@ -2436,8 +2459,7 @@ int main(int argc, char **argv) {
                 ViConfig cur = CFG;
                 cur.volume = g_volume; cur.always_on_top = g_aot; cur.subtitles_enabled = g_subs_on;
                 cur.letterbox_black = g_letterbox_black; cur.click_pause = g_click_pause; cur.theme = (g_theme == NTHEMES) ? -1 : g_theme;
-                if (!snap_ok) { snap = cur; snap_ok = true; }
-                else if (memcmp(&cur, &snap, sizeof cur) != 0) { viconfig_save(&cur); snap = cur; }
+                if (!snap_ok || memcmp(&cur, &snap, sizeof cur) != 0) { viconfig_save(&cur); snap = cur; snap_ok = true; }
             }
         }
 
@@ -2497,7 +2519,7 @@ int main(int argc, char **argv) {
     CFG.click_pause = g_click_pause; CFG.theme = (g_theme == NTHEMES) ? -1 : g_theme;
     if (g_fullscreen) { CFG.win_x = g_fs_x; CFG.win_y = g_fs_y; CFG.win_w = g_fs_w; CFG.win_h = g_fs_h; CFG.has_win = true; }   // pre-fullscreen geometry, not the monitor cover
     else if (!g_maximized && !os_is_zoomed(GetWindowHandle())) { Vector2 wp = GetWindowPosition(); CFG.win_x = (int)wp.x; CFG.win_y = (int)wp.y; CFG.win_w = GetScreenWidth(); CFG.win_h = GetScreenHeight(); CFG.has_win = true; }
-    if (!g_shot) { viconfig_save(&CFG); remember_current(); watch_save(); }   // last position before the player goes away
+    if (!g_shot) { remember_current(); viconfig_save(&CFG); watch_save(); }   // last position before the player goes away
     mediakeys_shutdown();   // drop the OS media session before the window goes
     menubar_shutdown();   // "bye" to Hisashi before the (slow) FFmpeg teardown
 

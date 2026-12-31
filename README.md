@@ -155,6 +155,10 @@ language, pinned controls, keep-pitch, the five video adjustments, and window ge
 delay for the last few hundred files, written as you watch. Delete it to forget everything;
 turning *Resume playback* off in Settings stops it being used.
 
+*Continue last file* (Settings, off by default) makes tivi start with whatever you watched last,
+where you left it, when it is opened without a file. Only that one path is kept, as `last_file`
+in `config.ini`; with the option off, neither it nor the path is in the file.
+
 ## Command line
 
 ```
